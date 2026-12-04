@@ -348,7 +348,9 @@ final class ArchiveBrowser {
         let isDiskImage = DmgArchiveReader.canHandle(url: url)
         let skipFlag = DmgSkipFlag()
         dmgSkipFlag = skipFlag
-        dmgMountFraction = isDiskImage ? 0 : nil
+        // 设置里开了「打开 DMG 时跳过校验」：不显示校验进度卡片，直接挂载
+        let skipVerify = AppSettings.dmgSkipVerify
+        dmgMountFraction = isDiskImage && !skipVerify ? 0 : nil
         dmgMountingName = isDiskImage ? url.lastPathComponent : nil
 
         Task.detached(priority: .userInitiated) { [weak self] in
@@ -356,13 +358,21 @@ final class ArchiveBrowser {
             do {
                 let reader: any ArchiveReading
                 if isDiskImage {
-                    // DMG：挂载时回调校验进度（"正在校验磁盘映像"），可随时跳过
+                    // DMG：默认挂载时回调校验进度（"正在校验磁盘映像"），可随时跳过；
+                    // 若设置默认跳过校验，则直接带 -noverify 挂载、不显示校验卡片
+                    let progress: (@Sendable (Double) -> Void)?
+                    if skipVerify {
+                        progress = nil
+                    } else {
+                        progress = { (fraction: Double) in
+                            Task { @MainActor in self.dmgMountFraction = fraction }
+                        }
+                    }
                     reader = try DmgArchiveReader(
                         url: url,
-                        verifyProgress: { fraction in
-                            Task { @MainActor in self.dmgMountFraction = fraction }
-                        },
-                        skipRequested: { skipFlag.get() }
+                        verifyProgress: progress,
+                        skipRequested: { skipFlag.get() },
+                        skipVerify: skipVerify
                     )
                     await MainActor.run { self.dmgMountFraction = nil }
                 } else {
@@ -698,7 +708,7 @@ final class ArchiveBrowser {
 
     /// 双击可进入浏览的压缩扩展名（与文件盒 BoxItem.isArchive 口径一致）。
     static let nestedArchiveExtensions: Set<String> = [
-        "zip", "7z", "rar", "tar", "gz", "tgz", "bz2", "xz", "lzma", "dmg", "iso", "jar", "apk",
+        "zip", "7z", "rar", "tar", "gz", "tgz", "bz2", "xz", "lzma", "dmg", "iso", "jar", "apk", "war",
         "zipx", "cbr", "taz", "tbz", "tbz2", "txz", "001",
     ]
 
@@ -899,17 +909,25 @@ final class ArchiveBrowser {
                     // 嵌套 DMG/ISO：与顶层打开一致，挂载校验进度显示在原窗口卡片中
                     // （标准 ISO9660/UDF 内容已在 canHandle 嗅探时排除，不会走这里）
                     let skipFlag = DmgSkipFlag()
+                    let skipVerify = AppSettings.dmgSkipVerify
                     await MainActor.run {
                         self.dmgSkipFlag = skipFlag
-                        self.dmgMountFraction = max(0, self.dmgMountFraction ?? 0)
+                        if !skipVerify { self.dmgMountFraction = max(0, self.dmgMountFraction ?? 0) }
                         if self.dmgMountingName == nil { self.dmgMountingName = url.lastPathComponent }
+                    }
+                    let progress: (@Sendable (Double) -> Void)?
+                    if skipVerify {
+                        progress = nil
+                    } else {
+                        progress = { (fraction: Double) in
+                            Task { @MainActor in self.dmgMountFraction = fraction }
+                        }
                     }
                     newReader = try DmgArchiveReader(
                         url: url,
-                        verifyProgress: { fraction in
-                            Task { @MainActor in self.dmgMountFraction = fraction }
-                        },
-                        skipRequested: { skipFlag.get() }
+                        verifyProgress: progress,
+                        skipRequested: { skipFlag.get() },
+                        skipVerify: skipVerify
                     )
                     await MainActor.run { self.dmgMountFraction = nil }
                 } else {
@@ -1926,13 +1944,17 @@ final class ArchiveBrowser {
         thumbnailQueue.removeAll()
         isPumpingThumbnails = false
         hoverPreviewCache.removeAll()
+        hoverPreviewOrder.removeAll()
         try? FileManager.default.removeItem(at: thumbnailCacheDirectory)
     }
 
     // MARK: - 空格 Quick Look / 悬停悬浮预览
 
-    /// 悬停预览大图缓存（480px），键为条目的包内路径。
+    /// 悬停预览大图缓存（最长边 1100px），键为条目的包内路径。
+    /// 单张约 4~5MB，必须限量，否则浏览大图包时内存会一路涨上去。
     private var hoverPreviewCache: [String: NSImage] = [:]
+    private var hoverPreviewOrder: [String] = []
+    private static let hoverPreviewCacheLimit = 12
     private var hoverPreviewDirectory = FileManager.default.temporaryDirectory
         .appendingPathComponent("afz-hoverpreview")
     /// 预览产物缓存（PreviewArtifactCache）：同一文件只解压一次，
@@ -2075,25 +2097,49 @@ final class ArchiveBrowser {
         return item
     }
 
-    /// 悬停预览图：优先命中 256px 缩略图缓存，否则生成 480px 大图。
-    /// 锁定态不生成（预览需要密码）。
+    /// 悬停预览图：生成 1100px 大图（浮层最大 520pt，视网膜 2x 下够锐），
+    /// 结果缓存复用。锁定态不生成（预览需要密码）。
     func hoverPreviewImage(for entry: ArchiveEntry) async -> NSImage? {
         if isBrowseLocked { return nil }
-        if let cached = hoverPreviewCache[entry.path] { return cached }
-        if let thumb = thumbnailCache[entry.path] { return thumb }
+        if let cached = hoverPreviewCache[entry.path] {
+            // 命中则提到队首（LRU：常用条目不被挤掉）
+            if let index = hoverPreviewOrder.firstIndex(of: entry.path) {
+                hoverPreviewOrder.remove(at: index)
+            }
+            hoverPreviewOrder.append(entry.path)
+            return cached
+        }
         guard let reader else { return nil }
         let path = entry.path
         let ext = (path as NSString).pathExtension.lowercased()
         let directory = hoverPreviewDirectory.appendingPathComponent(UUID().uuidString)
         let image = await Task.detached(priority: .userInitiated) {
             let image = ArchiveBrowser.generateThumbnail(
-                path: path, ext: ext, reader: reader, cacheDirectory: directory, maxPixel: 800
+                path: path, ext: ext, reader: reader, cacheDirectory: directory, maxPixel: 1100
             )
             try? FileManager.default.removeItem(at: directory)
             return image
         }.value
-        if let image { hoverPreviewCache[path] = image }
+        if let image {
+            hoverPreviewCache[path] = image
+            hoverPreviewOrder.append(path)
+            while hoverPreviewOrder.count > Self.hoverPreviewCacheLimit {
+                let evicted = hoverPreviewOrder.removeFirst()
+                hoverPreviewCache.removeValue(forKey: evicted)
+            }
+        }
         return image
+    }
+
+    /// 悬停文本快照：读条目开头原始字节（128KB，够 12000 字快照）。
+    /// 锁定态不读（需要密码）。
+    func textPreviewData(for entry: ArchiveEntry) async -> Data? {
+        if isBrowseLocked { return nil }
+        guard let reader else { return nil }
+        let path = entry.path
+        return await Task.detached(priority: .userInitiated) {
+            try? reader.previewData(path: path, maxBytes: 128 * 1024)
+        }.value
     }
 
     /// 悬停预览视频判定（视频自动播放；总开关与大小上限收口在「通用 → 悬浮预览」设置）。
@@ -2110,6 +2156,24 @@ final class ArchiveBrowser {
         let ext = (name as NSString).pathExtension.lowercased()
         return ["mp3", "wav", "aac", "flac", "m4a", "ogg", "aiff", "caf"].contains(ext)
     }
+
+    /// 悬停文本预览判定：纯文本/源码/配置族。
+    /// QLThumbnailGenerator 不为文本生成页面缩略图，这些类型悬停只出通用图标；
+    /// 这里改为读开头内容出文本快照（大小上限避免超大文件白读）。
+    nonisolated static func isHoverText(name: String, size: Int64) -> Bool {
+        guard size <= 2 * 1024 * 1024 else { return false }
+        let ext = (name as NSString).pathExtension.lowercased()
+        return textPreviewExtensions.contains(ext)
+    }
+
+    /// 文本快照覆盖的扩展名（含常见源码与配置格式）。
+    nonisolated static let textPreviewExtensions: Set<String> = [
+        "txt", "md", "log", "csv", "tsv", "srt", "vtt",
+        "json", "xml", "yaml", "yml", "ini", "cfg", "conf", "plist", "sql",
+        "html", "htm", "css", "scss", "less", "js", "ts", "vue", "jsx", "tsx",
+        "swift", "py", "java", "c", "h", "cpp", "hpp", "m", "mm", "cs", "go", "rs",
+        "php", "rb", "sh", "bat", "ps1", "tex", "strings",
+    ]
 
     /// 调试探针（AFZ_PROBE_SELECT=1）：轮询直到选中第一个文件；
     /// 当前层只有文件夹时自动逐层进入。用于自动化实测预览布局。
@@ -2496,7 +2560,7 @@ final class ArchiveBrowser {
         }
         // JAR/APK 数字签名：改动内容后原签名必然失效，保存前明确告知
         let ext = url.pathExtension.lowercased()
-        if (ext == "jar" || ext == "apk"),
+        if (ext == "jar" || ext == "apk" || ext == "war"),
            ArchiveEditPolicy.containsPackageSignature(paths: reader.entries.map(\.path)),
            !confirmBrokenPackageSignature() {
             return

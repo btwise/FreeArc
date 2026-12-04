@@ -307,7 +307,7 @@ struct MainWindowView: View {
     /// 可打开的压缩包扩展名（欢迎页拖入时区分「打开压缩包」与「创建压缩包」）。
     private static let archiveExtensions: Set<String> = [
         "zip", "zipx", "7z", "rar", "tar", "gz", "tgz", "bz2", "tbz", "xz", "txz",
-        "dmg", "cab", "iso", "lz", "lzma", "zst", "jar"
+        "dmg", "cab", "iso", "lz", "lzma", "zst", "jar", "war"
     ]
 
     private static func isArchiveFile(_ url: URL) -> Bool {

@@ -77,23 +77,27 @@ public final class DmgArchiveReader: ArchiveReading {
 
     /// 协议要求的默认打开方式（不回调校验进度）。
     public convenience init(url: URL) throws {
-        try self.init(url: url, verifyProgress: nil, skipRequested: nil, skipVerify: false)
+        try self.init(url: url, verifyProgress: nil, skipRequested: nil, skipVerifyDirect: false)
     }
 
     /// 校验进度回调；skipRequested 返回 true 时中止校验并直接挂载。
+    /// skipVerify 为 true 时挂载命令直接带 -noverify（设置里「打开 DMG 时跳过校验」）。
     public convenience init(
         url: URL,
         verifyProgress: (@Sendable (Double) -> Void)?,
-        skipRequested: (@Sendable () -> Bool)?
+        skipRequested: (@Sendable () -> Bool)?,
+        skipVerify: Bool = false
     ) throws {
-        try self.init(url: url, verifyProgress: verifyProgress, skipRequested: skipRequested, skipVerify: false)
+        try self.init(
+            url: url, verifyProgress: verifyProgress, skipRequested: skipRequested, skipVerifyDirect: skipVerify
+        )
     }
 
     private init(
         url: URL,
         verifyProgress: (@Sendable (Double) -> Void)?,
         skipRequested: (@Sendable () -> Bool)?,
-        skipVerify: Bool
+        skipVerifyDirect: Bool
     ) throws {
         guard fm.fileExists(atPath: url.path) else {
             throw ArchiveEngineError.unreadable("文件不存在")
@@ -111,7 +115,7 @@ public final class DmgArchiveReader: ArchiveReading {
             "-readonly", "-nobrowse", "-noautoopen",
             "-mountpoint", mountpoint.path,
         ]
-        if skipVerify {
+        if skipVerifyDirect {
             arguments.append("-noverify")
         }
 

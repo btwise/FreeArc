@@ -233,7 +233,7 @@ enum EntryIcon {
             return "tablecells"
         case "key", "ppt", "pptx":
             return "rectangle.on.rectangle"
-        case "zip", "zipx", "7z", "rar", "tar", "gz", "bz2", "xz", "jar", "apk":
+        case "zip", "zipx", "7z", "rar", "tar", "gz", "bz2", "xz", "jar", "apk", "war":
             return "doc.zipper"
         case "dmg", "iso":
             return "opticaldisc"

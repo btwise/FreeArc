@@ -88,6 +88,8 @@ public enum FileFormatCatalog {
                        summary: "Java 归档包，本质是 ZIP", caution: true),
         FileFormatInfo(id: "apk", title: "APK", extensions: ["apk"],
                        summary: "Android 应用安装包", caution: true),
+        FileFormatInfo(id: "war", title: "WAR", extensions: ["war"],
+                       summary: "Java Web 应用部署包，本质是 ZIP", caution: true),
     ]
 
     /// 推荐关联（首次使用种子 & 「使用推荐设置」按钮）：常用压缩包 + 单文件压缩。
@@ -105,7 +107,7 @@ public enum FileFormatCatalog {
             case .common: return ["zip", "sevenzip", "rar", "tar"].contains(info.id)
             case .singleFile: return ["gzip", "bzip2", "xz", "zstd", "lz4"].contains(info.id)
             case .diskAndOther: return ["dmg", "iso", "cab", "cpio", "lzh", "arj", "wim", "hfs"].contains(info.id)
-            case .packages: return ["deb", "rpm", "msi", "jar", "apk"].contains(info.id)
+            case .packages: return ["deb", "rpm", "msi", "jar", "apk", "war"].contains(info.id)
             }
         }
     }

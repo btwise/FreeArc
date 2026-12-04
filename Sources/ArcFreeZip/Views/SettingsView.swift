@@ -54,6 +54,7 @@ enum SettingsSection: String, CaseIterable, Identifiable {
         case .general:
             ["外观", "深色", "浅色", "跟随系统", "浏览", "视图", "图标", "列表", "分栏", "mini", "迷你", "轻量",
              "辅助", "隐藏", "悬浮", "预览", "视频", "音频", "静音", "核心", "cpu", "处理器",
+             "dmg", "校验", "跳过校验", "映像",
              "多线程", "mmt", "右键", "菜单", "访达", "气泡", "锁", "提示",
              "更新", "检查更新", "升级", "版本", "github", "releases"]
         case .extract: ["定位", "详情面板", "访达", "浏览"]
@@ -62,7 +63,7 @@ enum SettingsSection: String, CaseIterable, Identifiable {
             ["密码", "密码本", "解锁", "加密", "自动填充", "自动保存", "钥匙串", "keychain",
              "常用密码", "右键", "设置密码"]
         case .associations:
-            ["关联", "格式", "打开方式", "白名单", "zip", "7z", "rar", "tar", "gz",
+            ["关联", "格式", "打开方式", "白名单", "zip", "7z", "rar", "tar", "gz", "jar", "apk", "war",
              "dmg", "iso", "双击", "扩展名", "右键"]
         case .boxShelf: ["托盘", "快速", "拖放", "文件盒", "启用", "颜色", "色彩", "浓度",
                          "闲置", "收起", "动画", "图钉", "墨色", "主题"]
@@ -348,6 +349,7 @@ private struct GeneralSettingsPage: View {
     // 浏览
     @AppStorage(AppSettings.defaultViewModeKey) private var defaultViewModeRaw = 1
     @AppStorage(AppSettings.showAuxiliaryFilesKey) private var showAuxiliaryFiles = false
+    @AppStorage(AppSettings.dmgSkipVerifyKey) private var dmgSkipVerify = false
     @AppStorage(AppSettings.detailCollapsedKey) private var detailCollapsedByDefault = AppSettings.detailCollapsedDefault
     // 打开方式
     @AppStorage(AppSettings.openWithMiniKey) private var openWithMini = false
@@ -416,6 +418,11 @@ private struct GeneralSettingsPage: View {
             }
             SettingsRow(title: "显示辅助项目", description: "把 .DS_Store、__MACOSX 这类平时藏起来的系统文件也显示出来。", showsDivider: true) {
                 Toggle("", isOn: $showAuxiliaryFiles)
+                    .toggleStyle(.switch)
+                    .labelsHidden()
+            }
+            SettingsRow(title: "打开 DMG 时跳过校验", description: "可能缩短较大 DMG 的打开时间。", showsDivider: true) {
+                Toggle("", isOn: $dmgSkipVerify)
                     .toggleStyle(.switch)
                     .labelsHidden()
             }
@@ -880,6 +887,10 @@ private final class FinderMenuFlags: ObservableObject {
     @Published var extract: Bool {
         didSet { persist() }
     }
+    /// 移动设备/外置卷（U 盘、移动硬盘、DMG/ISO、网络卷）上是否也给右键菜单
+    @Published var externalVolumes: Bool {
+        didSet { persist() }
+    }
     @Published var browse: Bool {
         didSet {
             persist()
@@ -906,6 +917,7 @@ private final class FinderMenuFlags: ObservableObject {
         }
         enabled = flag(FinderMenuBridge.enabledKey)
         extract = flag(FinderMenuBridge.extractKey)
+        externalVolumes = flag(FinderMenuBridge.externalVolumesKey)
         browse = flag(FinderMenuBridge.browseKey)
         compress = flag(FinderMenuBridge.compressKey)
         compressAdvanced = flag(FinderMenuBridge.compressAdvancedKey)
@@ -917,6 +929,7 @@ private final class FinderMenuFlags: ObservableObject {
     private func persist() {
         UserDefaults.standard.set(enabled, forKey: FinderMenuBridge.enabledKey)
         UserDefaults.standard.set(extract, forKey: FinderMenuBridge.extractKey)
+        UserDefaults.standard.set(externalVolumes, forKey: FinderMenuBridge.externalVolumesKey)
         UserDefaults.standard.set(browse, forKey: FinderMenuBridge.browseKey)
         UserDefaults.standard.set(compress, forKey: FinderMenuBridge.compressKey)
         UserDefaults.standard.set(compressAdvanced, forKey: FinderMenuBridge.compressAdvancedKey)
@@ -936,6 +949,12 @@ private struct FinderMenuSettingsCard: View {
                 Toggle("", isOn: $flags.enabled)
                     .toggleStyle(.switch)
                     .labelsHidden()
+            }
+            SettingsRow(title: "移动设备也显示菜单", description: "U 盘、移动硬盘、挂载的 DMG/ISO 与网络卷上是否也出现 FreeArc 菜单。内置硬盘始终显示。", showsDivider: true) {
+                Toggle("", isOn: $flags.externalVolumes)
+                    .toggleStyle(.switch)
+                    .labelsHidden()
+                    .disabled(!flags.enabled)
             }
             SettingsRow(title: "解压菜单组", description: "提供几个常用的解压落点，想解到哪儿点哪个。", showsDivider: true) {
                 Toggle("", isOn: $flags.extract)

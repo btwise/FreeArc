@@ -220,7 +220,7 @@ struct BoxItem: Identifiable, Hashable {
         (try? url.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory ?? false
     }
     var isArchive: Bool {
-        ["zip", "7z", "rar", "tar", "gz", "tgz", "bz2", "xz", "lzma", "dmg", "iso", "jar", "apk",
+        ["zip", "7z", "rar", "tar", "gz", "tgz", "bz2", "xz", "lzma", "dmg", "iso", "jar", "apk", "war",
          "zipx", "cbr", "taz", "tbz", "tbz2", "txz", "001"]
             .contains(url.pathExtension.lowercased())
     }

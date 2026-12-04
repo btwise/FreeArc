@@ -83,7 +83,7 @@ public enum ZipPathDecoding {
 /// 支持：浏览、选择性解压、暂存区写入（失败/取消自动清理）。
 /// 加密 ZIP 在 M1 仅可识别与提示，解密能力由 M3 的 7-Zip 内核提供。
 public struct ZipArchiveReader: ArchiveReading {
-    public static let supportedExtensions: Set<String> = ["zip", "zipx", "jar", "apk"]
+    public static let supportedExtensions: Set<String> = ["zip", "zipx", "jar", "apk", "war"]
 
     private let archive: Archive
     private let url: URL

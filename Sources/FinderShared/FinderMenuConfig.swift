@@ -40,6 +40,9 @@ public struct FinderMenuConfig: Codable, Sendable {
     /// 扩展点选后只回传条目名，由主程序解析出真实密码）。
     /// 可选类型：老版本配置文件没有该键，缺失时按空处理，避免整份配置解码失败。
     public var passwords: [String]?
+    /// 是否在移动设备/外置卷（U 盘、移动硬盘、挂载的 DMG/ISO、网络卷）上也提供右键菜单。
+    /// 可选类型：老配置文件没有该键，缺失按 true 处理（保持老版本行为）。
+    public var externalVolumes: Bool?
 
     public init() {}
 
@@ -61,7 +64,8 @@ public struct FinderMenuConfig: Codable, Sendable {
         deleteAfterCompress: Bool,
         batchMode: String,
         formats: [String],
-        passwords: [String]? = nil
+        passwords: [String]? = nil,
+        externalVolumes: Bool? = nil
     ) {
         self.version = version
         self.enabled = enabled
@@ -74,6 +78,7 @@ public struct FinderMenuConfig: Codable, Sendable {
         self.batchMode = batchMode
         self.formats = formats
         self.passwords = passwords
+        self.externalVolumes = externalVolumes
     }
 
     public static let standard = FinderMenuConfig(
@@ -118,6 +123,12 @@ public struct FinderMenuConfig: Codable, Sendable {
     }
 }
 
+/// 跨进程通知：主程序改完配置后发一条系统级分布式通知，
+/// 扩展收到即重新登记监控目录——否则「移动设备菜单」开关要等下次插拔 U 盘才生效。
+public enum FinderConfigNotification {
+    public static let changed = Notification.Name("org.freearc.FreeArc.finder-config-changed")
+}
+
 /// 读取配置。**每次弹出菜单都直接读文件解析**（几 KB 的 JSON，成本可忽略）——
 /// 不再按 mtime 缓存：曾出现开关切换后扩展仍用旧缓存的问题。
 /// 读取顺序：沙盒内容器路径（必可读，主程序双写保证最新）→ 真实路径
@@ -148,7 +159,7 @@ public enum FinderConfigStore {
 public enum FinderFormats {
     /// 可读取（解压/浏览）的全部扩展名，与 Info.plist 声明保持同步。
     public static let readable: Set<String> = [
-        "zip", "zipx", "jar", "apk",
+        "zip", "zipx", "jar", "apk", "war",
         "7z", "rar", "r00",
         "tar", "gz", "bz2", "xz", "zst", "lz4", "tgz", "tbz2", "txz",
         "cab", "cpio", "lzh", "arj",

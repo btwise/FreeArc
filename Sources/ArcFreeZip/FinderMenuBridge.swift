@@ -16,6 +16,8 @@ enum FinderMenuBridge {
     static let compressAdvancedKey = "afz-finder-compress-advanced"
     static let deleteAfterExtractKey = "afz-finder-delete-after-extract"
     static let deleteAfterCompressKey = "afz-finder-delete-after-compress"
+    /// 移动设备/外置卷（U 盘、移动硬盘、挂载的 DMG/ISO、网络卷）上是否也给右键菜单
+    static let externalVolumesKey = "afz-finder-external-volumes"
     /// 关联格式白名单已由「文件关联」页接管：直接从 FileAssociationStore 派生，
     /// 不再单独持久化（旧键 afz-finder-formats 废弃）。
     static let formatsKey = "afz-finder-formats"
@@ -44,9 +46,15 @@ enum FinderMenuBridge {
             deleteAfterCompress: flag(deleteAfterCompressKey, default: true),
             batchMode: "summary",
             formats: FileFormatCatalog.whitelistExtensions(for: FileAssociationStore.load()),
-            passwords: passwordNames
+            passwords: passwordNames,
+            externalVolumes: flag(externalVolumesKey, default: true)
         )
         try? config.save()
+        // 通知扩展重新登记监控目录：FinderSync 的目录监控不跨文件系统边界，
+        // 移动设备菜单的开关必须让扩展重扫挂载点才能即时生效（否则要等下次插拔）。
+        DistributedNotificationCenter.default().postNotificationName(
+            FinderConfigNotification.changed, object: nil, userInfo: nil, deliverImmediately: true
+        )
     }
 
     // MARK: - 密码本联动

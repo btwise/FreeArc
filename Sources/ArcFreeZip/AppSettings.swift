@@ -17,6 +17,8 @@ enum AppSettings {
     // 浏览（设置窗口 · 通用）
     static let defaultViewModeKey = "afz-default-view-mode"
     static let showAuxiliaryFilesKey = "afz-show-auxiliary-files"
+    /// 打开 DMG 时跳过校验（默认关：保留校验以确保映像完整性；开启后挂载更快但不校验 CRC）
+    static let dmgSkipVerifyKey = "afz-dmg-skip-verify"
     // 悬浮预览（设置窗口 · 通用）
     static let hoverPreviewEnabledKey = "afz-hover-preview-enabled"
     static let hoverVideoEnabledKey = "afz-hover-video-enabled"
@@ -62,6 +64,13 @@ enum AppSettings {
     static var showAuxiliaryFiles: Bool {
         get { UserDefaults.standard.object(forKey: showAuxiliaryFilesKey) as? Bool ?? false }
         set { UserDefaults.standard.set(newValue, forKey: showAuxiliaryFilesKey) }
+    }
+
+    /// 打开 DMG 时是否跳过校验（默认关；开启后 hdiutil 挂载加 -noverify，缩短大映像打开时间）。
+    /// 供非 SwiftUI 场景（ArchiveBrowser 的后台挂载任务）读取。
+    static var dmgSkipVerify: Bool {
+        get { UserDefaults.standard.object(forKey: dmgSkipVerifyKey) as? Bool ?? false }
+        set { UserDefaults.standard.set(newValue, forKey: dmgSkipVerifyKey) }
     }
 
     // MARK: - 打开方式（通用设置）

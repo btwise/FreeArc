@@ -76,7 +76,11 @@ if [[ $UNIVERSAL -eq 1 ]]; then
     echo "==> swift build -c ${CONFIG}（arm64 + x86_64）"
     PRODUCTS_DIR=".build/apple/Products/Release"
     [[ $CONFIG == "debug" ]] && PRODUCTS_DIR=".build/apple/Products/Debug"
-    if swift build -c "$CONFIG" --arch arm64 --arch x86_64 --disable-sandbox; then
+    # 通用构建必须给 swiftc 也带上 -disable-sandbox：宏插件（@Observable 等）的
+    # 插件服务器在受限环境里会返回 malformed response，只加 SwiftPM 的
+    # --disable-sandbox 不够，必须同时关掉前端沙盒
+    if swift build -c "$CONFIG" --arch arm64 --arch x86_64 --disable-sandbox \
+        -Xswiftc -Xfrontend -Xswiftc -disable-sandbox; then
         BIN_PATH="$PRODUCTS_DIR/ArcFreeZip"
         FINDER_BIN="$PRODUCTS_DIR/FreeArcFinderSync"
     else
@@ -128,10 +132,13 @@ SRCROOT="$PWD" sh scripts/copy_7zz.sh
 # ── 访达扩展（先内后外签名）─────────────────────────────────────────────
 if [[ -f "$FINDER_BIN" ]]; then
     APPEX="$APP_BUNDLE/Contents/PlugIns/FreeArcFinderSync.appex"
-    mkdir -p "$APPEX/Contents/MacOS"
+    mkdir -p "$APPEX/Contents/MacOS" "$APPEX/Contents/Resources"
     cp Resources/FinderSync-Info.plist "$APPEX/Contents/Info.plist"
     printf 'XPC!' > "$APPEX/Contents/PkgInfo"
     cp "$FINDER_BIN" "$APPEX/Contents/MacOS/FreeArcFinderSync"
+    # 右键菜单项的应用小图标：必须随 appex 自带一份——沙盒扩展读宿主 app
+    # 的资源不保证放行，读自己包内的资源永远可靠
+    cp Resources/FreeArc.icns "$APPEX/Contents/Resources/FreeArc.icns"
     if [[ $DO_SIGN -eq 1 ]]; then
         codesign --force --sign "$SIGN_ID" \
             --entitlements Resources/FinderSync.entitlements --timestamp=none "$APPEX"

@@ -67,6 +67,15 @@ final class QuickLookPresenter: NSObject, QLPreviewPanelDataSource, QLPreviewPan
 // MARK: - 悬停悬浮预览
 
 struct HoverPreviewModel {
+    /// 图片等比缩到最长边 ≤ maxSide 的精确显示尺寸（小图不放大）。
+    static func fittedSize(of original: CGSize, maxSide: CGFloat) -> CGSize {
+        guard original.width > 0, original.height > 0 else { return original }
+        let longest = max(original.width, original.height)
+        guard longest > maxSide else { return original }
+        let ratio = maxSide / longest
+        return CGSize(width: original.width * ratio, height: original.height * ratio)
+    }
+
     let name: String
     let typeText: String
     let sizeText: String
@@ -78,6 +87,32 @@ struct HoverPreviewModel {
     var videoAspect: CGFloat?
     /// 音频文件（设置开启「自动播放音频」）悬停试听。
     var audioURL: URL?
+    /// 纯文本/源码/配置：显示开头内容快照（QL 不给文本出缩略图，这里补上）。
+    var textSnippet: String? = nil
+
+    /// 从原始字节取文本快照：UTF-8 优先，中文环境回退 GB18030；
+    /// 含 NUL 字节视为二进制不预览；截断在多字节字符边界上时退删尾部再试。
+    static func textSnippet(from data: Data, maxBytes: Int = 64 * 1024) -> String? {
+        var chunk = data.prefix(maxBytes)
+        guard !chunk.isEmpty, !chunk.contains(0) else { return nil }
+        let gb18030 = String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(
+            CFStringEncoding(CFStringEncodings.GB_18030_2000.rawValue)))
+        for encoding in [String.Encoding.utf8, gb18030] {
+            var candidate = chunk
+            for _ in 0..<3 {
+                if let text = String(data: candidate, encoding: encoding), !text.isEmpty {
+                    // 控制显示规模：超长内容只留开头（浮层是快照，不是编辑器）
+                    let limit = 12_000
+                    if text.count > limit {
+                        return text.prefix(limit) + "\n…"
+                    }
+                    return text
+                }
+                candidate = candidate.dropLast()
+            }
+        }
+        return nil
+    }
 
     /// 读视频轨道的原始宽高比（考虑旋转矩阵；竖拍视频也正确）。
     static func videoAspectRatio(for url: URL) async -> CGFloat? {
@@ -99,8 +134,8 @@ struct HoverVideoView: NSViewRepresentable {
 
     func makeNSView(context: Context) -> AVPlayerView {
         let view = AVPlayerView()
-        // .floating：控制条平时隐藏，鼠标移到画面上才浮出（与访达预览一致）
-        view.controlsStyle = .floating
+        // .inline：视频底部常驻完整控制条（播放/进度/时间/音量，QuickLook 视频预览同款）
+        view.controlsStyle = .inline
         view.videoGravity = .resizeAspect
         view.showsFullScreenToggleButton = false
         view.allowsPictureInPicturePlayback = false
@@ -162,6 +197,9 @@ struct HoverAudioView: View {
 
     @State private var player: AVPlayer?
     @State private var timeObserver: Any?
+    /// 播放结束回环的观察者：必须持有并在消失时移除，否则每次悬停都会残留一个，
+    /// 越攒越多（每个都强持有 player，白占内存）
+    @State private var endObserver: NSObjectProtocol?
     /// 声浪条相位（0...1 循环），播放中随时间推进。
     @State private var phase: Double = 0
     @State private var isPlaying = false
@@ -209,7 +247,7 @@ struct HoverAudioView: View {
             phase += 0.18
             if phase > 1 { phase -= 1 }
         }
-        NotificationCenter.default.addObserver(
+        endObserver = NotificationCenter.default.addObserver(
             forName: .AVPlayerItemDidPlayToEndTime, object: player.currentItem, queue: .main
         ) { _ in
             player.seek(to: .zero)
@@ -221,9 +259,28 @@ struct HoverAudioView: View {
     private func stopPlayback() {
         if let timeObserver { player?.removeTimeObserver(timeObserver) }
         timeObserver = nil
+        if let endObserver { NotificationCenter.default.removeObserver(endObserver) }
+        endObserver = nil
         player?.pause()
         player = nil
         isPlaying = false
+    }
+}
+
+/// 悬停预览的文本快照：纯文本/源码/配置显示开头内容（QuickLook 文本预览同款风格）。
+struct HoverTextView: View {
+    let snippet: String
+
+    var body: some View {
+        ScrollView {
+            Text(snippet)
+                .font(.system(size: 12, design: .monospaced))
+                .lineSpacing(3)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(16)
+        }
+        .frame(width: 400, height: 440)
+        .background(Theme.cardBackground)
     }
 }
 
@@ -235,20 +292,25 @@ struct HoverPreviewCard: View {
     var body: some View {
         ZStack {
             if let videoURL = model.videoURL {
-                // 按视频原始比例给画幅（上限 480×420，避免竖拍视频占满整屏）
+                // 按视频原始比例给画幅（上限 520×400，避免竖拍视频占满整屏）
                 let aspect = model.videoAspect ?? 16.0 / 9.0
-                let videoWidth: CGFloat = 480
-                let videoHeight = min(max(videoWidth / aspect, 160), 420)
+                let videoWidth: CGFloat = 520
+                let videoHeight = min(max(videoWidth / aspect, 160), 400)
                 HoverVideoView(url: videoURL)
                     .frame(width: videoWidth, height: videoHeight)
             } else if let audioURL = model.audioURL {
                 HoverAudioView(url: audioURL)
+            } else if let snippet = model.textSnippet {
+                HoverTextView(snippet: snippet)
             } else if let image = model.image {
+                // 按图片实际比例算出精确显示尺寸（最长边 ≤ 520，小图不放大），
+                // 让浮层窗口严丝合缝贴住图片，四周不留透明空带
+                let size = HoverPreviewModel.fittedSize(of: image.size, maxSide: 520)
                 Image(nsImage: image)
                     .resizable()
                     .interpolation(.high)
                     .scaledToFit()
-                    .frame(maxWidth: 400, maxHeight: 400)
+                    .frame(width: size.width, height: size.height)
             } else {
                 // 没有缩略图的类型：只显示类型图标，同样不带文字
                 RoundedRectangle(cornerRadius: 12)
@@ -262,17 +324,6 @@ struct HoverPreviewCard: View {
             }
         }
         .clipShape(RoundedRectangle(cornerRadius: 10))
-        .overlay(alignment: .bottomTrailing) {
-            // 仅视频显示静音状态角标（跟随「视频默认静音」设置）
-            if model.videoURL != nil {
-                Image(systemName: AppSettings.hoverVideoMuted ? "speaker.slash.fill" : "speaker.wave.2.fill")
-                    .font(.system(size: 10))
-                    .foregroundStyle(.white)
-                    .padding(6)
-                    .background(Color.black.opacity(0.45), in: Circle())
-                    .padding(8)
-            }
-        }
         .overlay(
             RoundedRectangle(cornerRadius: 10)
                 .strokeBorder(Color.black.opacity(0.08), lineWidth: 1)
@@ -297,6 +348,9 @@ final class HoverPreviewPanel {
     private var isInteractive = false
     private var cursorInside = false
     private var pendingHide: DispatchWorkItem?
+    /// 显示/隐藏代数：淡出动画未结束时又弹出新预览，旧的完成回调必须作废，
+    /// 否则会把刚填好的内容清空、把窗口收起来（表现为预览一闪过就没）。
+    private var generation = 0
 
     /// 浮层是否正在显示（跨文件滑动时用短延迟直接换内容）
     var isVisible: Bool { panel?.isVisible ?? false }
@@ -315,8 +369,14 @@ final class HoverPreviewPanel {
         panel.ignoresMouseEvents = !isInteractive
 
         panel.setFrame(CGRect(origin: anchor(for: mouse, size: size), size: size), display: true)
+        generation += 1
         if panel.isVisible {
-            panel.alphaValue = 1
+            // 上一次淡出可能还在跑：用 0 时长动画立刻把透明度拉回 1，
+            // 否则淡出动画会在收尾时把窗口推到全透明（预览只剩阴影/不可见）
+            NSAnimationContext.runAnimationGroup { context in
+                context.duration = 0
+                panel.animator().alphaValue = 1
+            }
         } else {
             panel.alphaValue = 0
             panel.orderFront(nil)
@@ -330,18 +390,12 @@ final class HoverPreviewPanel {
         startFollowing()
     }
 
-    /// 锚点：光标右下方（对齐原版：预览从悬停行下方展开），右缘溢出翻到左侧，
-    /// 底缘溢出翻到上方，并收进屏幕可见区。
+    /// 锚点：光标右下方（浮层顶边在光标下方约 20pt），不翻转方向，
+    /// 只在溢出屏幕时整体收进可见区。
     private func anchor(for mouse: CGPoint, size: CGSize) -> CGPoint {
-        var origin = CGPoint(x: mouse.x + 16, y: mouse.y + 20)
+        var origin = CGPoint(x: mouse.x + 16, y: mouse.y - 20 - size.height)
         if let screen = NSScreen.screens.first(where: { $0.frame.contains(mouse) }) ?? NSScreen.main {
             let visible = screen.visibleFrame
-            if origin.x + size.width > visible.maxX - 8 {
-                origin.x = mouse.x - 16 - size.width
-            }
-            if origin.y + size.height > visible.maxY - 8 {
-                origin.y = mouse.y - 10 - size.height
-            }
             origin.x = max(visible.minX + 8, min(origin.x, visible.maxX - size.width - 8))
             origin.y = max(visible.minY + 8, min(origin.y, visible.maxY - size.height - 8))
         }
@@ -384,25 +438,27 @@ final class HoverPreviewPanel {
         savedMouseMovedFlags.removeAll()
     }
 
-    /// 把浮层重新锚到当前光标旁（跟随移动只挪位置，不重建内容）。
-    /// 视频模式下光标一旦进入画面就停止跟随——否则永远追不上、点不到控制条。
+    /// 视频模式：光标进入画面即停手（可点控制条），离开画面收起，窗口位置不动；
+    /// 图片/音频模式：浮层跟随光标移动（浮层对鼠标穿透，不算「进入」）。
     private func followCursor() {
-        guard panel?.isVisible == true, currentModel != nil, let panel else { return }
-        let size = currentSize ?? .zero
+        guard panel?.isVisible == true, let model = currentModel, let panel else { return }
         let mouse = NSEvent.mouseLocation
-        let inside = panel.frame.contains(mouse)
-        if inside {
-            cursorInside = true
-            pendingHide?.cancel()
-            pendingHide = nil
+        if model.videoURL != nil {
+            let inside = panel.frame.contains(mouse)
+            if inside {
+                cursorInside = true
+                pendingHide?.cancel()
+                pendingHide = nil
+                return
+            }
+            if cursorInside {
+                // 从画面移出：视频预览随之收起（与「移开文件就消失」一致）
+                cursorInside = false
+                hide()
+            }
             return
         }
-        if cursorInside {
-            // 从画面移出：视频预览随之收起（与「移开文件就消失」一致）
-            cursorInside = false
-            hide()
-            return
-        }
+        guard let size = currentSize else { return }
         panel.setFrame(CGRect(origin: anchor(for: mouse, size: size), size: size), display: true)
     }
 
@@ -426,14 +482,20 @@ final class HoverPreviewPanel {
         cursorInside = false
         currentModel = nil
         stopFollowing()
+        generation += 1
+        let token = generation
         guard let panel, panel.isVisible else { return }
         NSAnimationContext.runAnimationGroup({ context in
             context.duration = 0.1
             panel.animator().alphaValue = 0
-        }, completionHandler: {
-            panel.orderOut(nil)
-            // 释放视频播放器，避免悬停离开后继续解码
-            panel.contentView = nil
+        }, completionHandler: { [weak self] in
+            MainActor.assumeIsolated {
+                // 淡出期间又弹出了新预览（代数已变）→ 作废，不能收窗口、不能清内容
+                guard let self, self.generation == token else { return }
+                panel.orderOut(nil)
+                // 释放视频播放器，避免悬停离开后继续解码
+                panel.contentView = nil
+            }
         })
     }
 
@@ -495,6 +557,7 @@ private struct ArchiveHoverPreviewModifier: ViewModifier {
                         var videoURL: URL?
                         var videoAspect: CGFloat?
                         var audioURL: URL?
+                        var textSnippet: String?
                         if ArchiveBrowser.isHoverVideo(name: entry.name, size: entry.size) {
                             videoURL = await browser.previewArtifact(for: entry)
                             if let videoURL { videoAspect = await HoverPreviewModel.videoAspectRatio(for: videoURL) }
@@ -502,8 +565,13 @@ private struct ArchiveHoverPreviewModifier: ViewModifier {
                                   AppSettings.hoverAudioAutoplay, !browser.isBrowseLocked {
                             // 音频自动试听：解出临时文件交给播放层
                             audioURL = await browser.previewArtifact(for: entry)
+                        } else if ArchiveBrowser.isHoverText(name: entry.name, size: entry.size) {
+                            // 纯文本族：读开头内容出文本快照（不解临时文件，previewData 直读）
+                            if let data = await browser.textPreviewData(for: entry) {
+                                textSnippet = HoverPreviewModel.textSnippet(from: data)
+                            }
                         }
-                        let image: NSImage? = videoURL == nil && audioURL == nil
+                        let image: NSImage? = videoURL == nil && audioURL == nil && textSnippet == nil
                             ? await browser.hoverPreviewImage(for: entry)
                             : nil
                         guard !Task.isCancelled else { return }
@@ -516,7 +584,8 @@ private struct ArchiveHoverPreviewModifier: ViewModifier {
                                 image: image,
                                 videoURL: videoURL,
                                 videoAspect: videoAspect,
-                                audioURL: audioURL
+                                audioURL: audioURL,
+                                textSnippet: textSnippet
                             ),
                             at: NSEvent.mouseLocation
                         )
@@ -543,7 +612,7 @@ private struct ArchiveHoverPreviewModifier: ViewModifier {
 /// 磁盘真实文件的预览支持：无需解压，直接取系统缩略图 / 原文件 URL。
 @MainActor
 enum CreationPreviewSupport {
-    /// 悬停预览卡片模型（图片/文档走系统缩略图，小视频直接播放原文件）。
+    /// 悬停预览卡片模型（图片/文档走系统缩略图，小视频直接播放原文件，纯文本出内容快照）。
     static func hoverModel(for item: CreationItem) async -> HoverPreviewModel {
         var videoURL: URL?
         var videoAspect: CGFloat?
@@ -551,20 +620,31 @@ enum CreationPreviewSupport {
             videoURL = item.url
             videoAspect = await HoverPreviewModel.videoAspectRatio(for: item.url)
         }
-        let image: NSImage? = videoURL == nil ? await thumbnail(for: item.url) : nil
+        var textSnippet: String?
+        if videoURL == nil,
+           !ArchiveBrowser.isHoverAudio(name: item.name),
+           ArchiveBrowser.isHoverText(name: item.name, size: item.size),
+           let handle = try? FileHandle(forReadingFrom: item.url) {
+            defer { try? handle.close() }
+            if let data = try? handle.read(upToCount: 128 * 1024) {
+                textSnippet = HoverPreviewModel.textSnippet(from: data)
+            }
+        }
+        let image: NSImage? = videoURL == nil && textSnippet == nil ? await thumbnail(for: item.url) : nil
         return HoverPreviewModel(
             name: item.name,
             typeText: FileTypeDescription.describe(name: item.name),
             sizeText: ByteFormatter.string(from: item.size),
             image: image,
             videoURL: videoURL,
-            videoAspect: videoAspect
+            videoAspect: videoAspect,
+            textSnippet: textSnippet
         )
     }
 
     /// 系统缩略图（Quick Look 缩略图服务，覆盖图片/文档/表格等常见类型）。
-    /// 800px：悬浮预览最大 400pt，视网膜屏 2x 下正好够锐。
-    static func thumbnail(for url: URL, maxPixel: CGFloat = 800) async -> NSImage? {
+    /// 1100px：悬浮预览最大 520pt，视网膜屏 2x 下正好够锐。
+    static func thumbnail(for url: URL, maxPixel: CGFloat = 1100) async -> NSImage? {
         await withCheckedContinuation { continuation in
             let request = QLThumbnailGenerator.Request(
                 fileAt: url,

@@ -27,9 +27,72 @@ final class FinderSync: FIFinderSync {
     override init() {
         super.init()
         FormatZipBootstrap.registerEngines()
-        // 监听整卷：用户在任意目录右键都能看到菜单。
-        // （「在移动存储中开启右键菜单」等更细的控制留给设置分区，届时按卷挂载点登记。）
-        FIFinderSyncController.default().directoryURLs = [URL(fileURLWithPath: "/")]
+        // 监控范围 = 启动盘根目录 + 每个已挂载卷的挂载点（见 refreshMonitoredVolumes）
+        refreshMonitoredVolumes()
+        // 扩展是常驻进程：插拔 U 盘/移动硬盘、挂载 DMG、卷改名时重新登记
+        let center = NSWorkspace.shared.notificationCenter
+        for name in [
+            NSWorkspace.didMountNotification,
+            NSWorkspace.didUnmountNotification,
+            NSWorkspace.didRenameVolumeNotification,
+        ] {
+            center.addObserver(self, selector: #selector(volumesDidChange(_:)), name: name, object: nil)
+        }
+        // 主程序改了「移动设备菜单」开关：立刻重扫，不用等下次插拔
+        DistributedNotificationCenter.default().addObserver(
+            self,
+            selector: #selector(volumesDidChange(_:)),
+            name: FinderConfigNotification.changed,
+            object: nil
+        )
+    }
+
+    @objc private func volumesDidChange(_ notification: Notification) {
+        // 卸载/改名时卷列表已经变化，统一重扫最稳（不做增量维护，避免残留失效挂载点）。
+        // 挂载通知可能来自磁盘仲裁的后台线程，而 directoryURLs 只应在主线程改——
+        // 框架内部会据此重算监控表，跨线程写有竞态风险。
+        if Thread.isMainThread {
+            refreshMonitoredVolumes()
+        } else {
+            performSelector(onMainThread: #selector(refreshVolumesOnMain), with: nil, waitUntilDone: false)
+        }
+    }
+
+    @objc private func refreshVolumesOnMain() {
+        refreshMonitoredVolumes()
+    }
+
+    /// 重新登记监控目录：`/`（启动盘）+ 所有已挂载卷的挂载点。
+    ///
+    /// ⚠️ FinderSync 的目录监控**不跨文件系统边界**（框架已知限制，Apple 文档未写明但实测如此）：
+    /// 只登记 `/` 时，U 盘、移动硬盘、挂载的 DMG/ISO、网络卷上的文件右键**全都没有**本扩展菜单，
+    /// 而这些卷的路径明明都在 `/` 之下。必须把每个挂载点单独登记才行。
+    private func refreshMonitoredVolumes() {
+        // 「移动设备菜单」开关关闭时只登记启动盘（`/`），外置卷一律不挂菜单
+        let includeExternal = FinderConfigStore.current().externalVolumes ?? true
+        var urls: Set<URL> = [URL(fileURLWithPath: "/")]
+        var mounted: [URL]?
+        if includeExternal {
+            mounted = FileManager.default.mountedVolumeURLs(
+                includingResourceValuesForKeys: nil, options: [.skipHiddenVolumes]
+            )
+            if let mounted { urls.formUnion(mounted) }
+            // 兜底：个别环境（沙盒限制/系统异常）mountedVolumeURLs 可能拿不到列表，
+            // 直接从 /Volumes 枚举挂载点目录补上
+            if (mounted ?? []).isEmpty,
+               let names = try? FileManager.default.contentsOfDirectory(
+                   at: URL(fileURLWithPath: "/Volumes"),
+                   includingPropertiesForKeys: [.isDirectoryKey],
+                   options: [.skipsHiddenFiles]
+               ) {
+                urls.formUnion(names.filter { (try? $0.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory == true })
+            }
+        }
+        let controller = FIFinderSyncController.default()
+        guard controller.directoryURLs != urls else { return }
+        controller.directoryURLs = urls
+        let names = mounted?.map(\.lastPathComponent).sorted().joined(separator: "、") ?? "-"
+        FinderTaskRunner.appendLog("监控卷更新：\(urls.count) 个（外置=\(includeExternal)，\(names)）")
     }
 
     // 工具栏按钮（访达工具栏「自定义工具栏」里可拖出，非必需但一并提供）
@@ -37,17 +100,33 @@ final class FinderSync: FIFinderSync {
     override var toolbarItemToolTip: String { "FreeArc 快速操作" }
     override var toolbarItemImage: NSImage { appIconImage() }
 
-    /// 应用图标（菜单每项开头展示宿主 App 图标，一眼可辨）。读宿主 .app 的 icns 一次并缓存，
+    /// 应用图标（菜单每项开头展示宿主 App 图标，一眼可辨）。
+    /// 读取顺序：appex 自己包内的 icns（沙盒内必可读）→ 宿主 .app 的 icns。
+    /// 都失败时给一个通用箱形符号兜底——绝不能返回空图，否则菜单项前光秃秃没有图标。
     /// 避开 NSWorkspace.icon 的 AppKit 线程约束（菜单回调在后台队列）。
     private func appIconImage() -> NSImage {
         if let cached = Self.cachedAppIcon { return cached }
-        var image = NSImage(size: NSSize(width: 32, height: 32))
-        if let app = FinderTaskRunner.hostAppPath {
-            let iconPath = app + "/Contents/Resources/FreeArc.icns"
-            if let loaded = NSImage(contentsOfFile: iconPath) { image = loaded }
+        var image: NSImage?
+        if let url = Bundle.main.url(forResource: "FreeArc", withExtension: "icns") {
+            image = NSImage(contentsOf: url)
         }
-        Self.cachedAppIcon = image
-        return image
+        if image == nil, let app = FinderTaskRunner.hostAppPath {
+            image = NSImage(contentsOfFile: app + "/Contents/Resources/FreeArc.icns")
+        }
+        let icon = image ?? {
+            // 兜底：系统符号渲染成模板图（菜单里同样可辨识）
+            let fallback = NSImage(size: NSSize(width: 18, height: 18))
+            let symbol = NSImage(systemSymbolName: "shippingbox", accessibilityDescription: "FreeArc")
+            if let symbol {
+                let config = NSImage.SymbolConfiguration(pointSize: 13, weight: .regular)
+                let sized = symbol.withSymbolConfiguration(config) ?? symbol
+                sized.isTemplate = true
+                return sized
+            }
+            return fallback
+        }()
+        Self.cachedAppIcon = icon
+        return icon
     }
     private nonisolated(unsafe) static var cachedAppIcon: NSImage?
 

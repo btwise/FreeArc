@@ -387,7 +387,7 @@ public enum ArchiveEditCapability: Equatable, Sendable {
 /// 分卷包的产物是物理切分文件，重写会打乱卷结构，同样只读。
 public enum ArchiveEditPolicy {
     /// 允许编辑的扩展名：ZIP 容器，以及 JAR/APK 这类以 ZIP 为容器的包。
-    public static let editableExtensions: Set<String> = ["zip", "zipx", "jar", "apk"]
+    public static let editableExtensions: Set<String> = ["zip", "zipx", "jar", "apk", "war"]
 
     public static func capability(
         url: URL?,
