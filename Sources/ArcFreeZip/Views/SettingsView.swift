@@ -350,6 +350,7 @@ private struct GeneralSettingsPage: View {
     @AppStorage(AppSettings.defaultViewModeKey) private var defaultViewModeRaw = 1
     @AppStorage(AppSettings.showAuxiliaryFilesKey) private var showAuxiliaryFiles = false
     @AppStorage(AppSettings.dmgSkipVerifyKey) private var dmgSkipVerify = false
+    @AppStorage(AppSettings.inPlaceEditingEnabledKey) private var inPlaceEditingEnabled = true
     @AppStorage(AppSettings.detailCollapsedKey) private var detailCollapsedByDefault = AppSettings.detailCollapsedDefault
     // 打开方式
     @AppStorage(AppSettings.openWithMiniKey) private var openWithMini = false
@@ -418,6 +419,11 @@ private struct GeneralSettingsPage: View {
             }
             SettingsRow(title: "显示辅助项目", description: "把 .DS_Store、__MACOSX 这类平时藏起来的系统文件也显示出来。", showsDivider: true) {
                 Toggle("", isOn: $showAuxiliaryFiles)
+                    .toggleStyle(.switch)
+                    .labelsHidden()
+            }
+            SettingsRow(title: "允许包内修改文件内容", description: "用关联应用打开包内文件并保存后，顶栏会出现保存按钮，可把改动写回原压缩包。支持 ZIP、7Z 与 TAR 系列；RAR 与磁盘映像只读。", showsDivider: true) {
+                Toggle("", isOn: $inPlaceEditingEnabled)
                     .toggleStyle(.switch)
                     .labelsHidden()
             }

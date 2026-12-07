@@ -22,6 +22,125 @@ public struct CreationProgress: Sendable {
 /// 压缩包内路径以「所有条目的公共祖先目录」为基准取相对路径（与访达压缩行为一致）。
 /// 注：RAR 压缩算法专有（7zz 只解不压），创建格式不含 RAR。
 public enum SevenZipWriter {
+    /// 包内编辑保存专用：把一个暂存目录里的完整条目树按**原格式**重打包。
+    ///
+    /// 与 `create(items:)` 的区别：
+    /// · 输入是「压缩包根目录」的内容，条目名天然就是包内相对路径，不需要公共祖先推导；
+    /// · preserveMetadata 固定开启——不能因为「默认清理辅助文件」把原包里的 __MACOSX
+    ///   等条目悄悄丢掉（包内编辑的语义是只改用户改过的部分）；
+    /// · 支持密码透传，解锁后的加密包可原格式写回。
+    public static func repackDirectory(
+        _ directory: URL,
+        to output: URL,
+        format: ArchiveFormat,
+        password: String? = nil,
+        level: Int = 5,
+        threadLimit: Int? = nil,
+        progress: (@Sendable (CreationProgress) -> Void)? = nil
+    ) throws {
+        let fm = FileManager.default
+        let entries = (try? fm.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)) ?? []
+        if entries.isEmpty {
+            try createEmptyArchive(
+                format: format, to: output, password: password,
+                level: level, threadLimit: threadLimit
+            )
+            return
+        }
+        let options = CreationOptions(
+            level: level, format: format, password: password,
+            preserveMetadata: true, threadLimit: threadLimit
+        )
+        try create(items: entries, to: output, options: options, progress: progress)
+    }
+
+    /// 条目全被删光时仍要产出一个**同格式**的空包。
+    /// TAR 系先用 bsdtar 打空 tar 再压缩；ZIP/7Z 用占位条目打包后由 7zz 删除该条目。
+    private static func createEmptyArchive(
+        format: ArchiveFormat,
+        to output: URL,
+        password: String?,
+        level: Int,
+        threadLimit: Int?
+    ) throws {
+        guard let binary = SevenZipReader.locateBinary() else {
+            throw ArchiveEngineError.creationFailed("未找到 7zz 内核")
+        }
+        let fm = FileManager.default
+        let holder = fm.temporaryDirectory.appendingPathComponent("afz-empty-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: holder, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: holder) }
+
+        let options = CreationOptions(
+            level: level, format: format, password: password,
+            preserveMetadata: true, threadLimit: threadLimit
+        )
+        if isTarFamily(format) {
+            let tarURL = holder.appendingPathComponent("empty.tar")
+            let tar = runProcess(
+                URL(fileURLWithPath: "/usr/bin/tar"),
+                ["-cf", tarURL.path, "-T", "/dev/null"],
+                currentDirectory: holder
+            ) { _ in !Task.isCancelled }
+            guard tar.status == 0 else {
+                throw ArchiveEngineError.creationFailed("无法生成空 TAR：\(tar.stderr)")
+            }
+            if format == .tar {
+                try fm.moveItem(at: tarURL, to: output)
+                return
+            }
+            var args = baseArguments(format: format, options: options, splitSize: nil)
+            args.append(output.path)
+            args.append(tarURL.path)
+            let result = runProcess(binary, args, currentDirectory: holder) { _ in !Task.isCancelled }
+            guard result.status == 0 else {
+                throw ArchiveEngineError.creationFailed(result.stderr.trimmingCharacters(in: .whitespacesAndNewlines))
+            }
+            return
+        }
+
+        let placeholder = holder.appendingPathComponent(".afz-empty-placeholder")
+        try Data().write(to: placeholder)
+        try create(items: [placeholder], to: output, options: options)
+        var args = ["d", "-y", "-bso0", "-bsp1"]
+        if let password, !password.isEmpty { args.append("-p\(password)") }
+        args += [output.path, ".afz-empty-placeholder"]
+        let result = runProcess(binary, args, currentDirectory: holder) { _ in !Task.isCancelled }
+        guard result.status == 0 else {
+            throw ArchiveEngineError.creationFailed("无法生成空压缩包：\(result.stderr.trimmingCharacters(in: .whitespacesAndNewlines))")
+        }
+    }
+
+    /// 单文件压缩体（TAR.GZ/XZ/BZ2/ZST）的写回：内层 tar 已经是完整条目树，
+    /// 只需重新压缩，绝不能「对 tar 再打一次 tar」造成双重套娃。
+    public static func repackCompressedTar(
+        _ tarFile: URL,
+        to output: URL,
+        format: ArchiveFormat,
+        password: String? = nil,
+        level: Int = 5,
+        threadLimit: Int? = nil
+    ) throws {
+        guard let binary = SevenZipReader.locateBinary() else {
+            throw ArchiveEngineError.creationFailed("未找到 7zz 内核")
+        }
+        let options = CreationOptions(
+            level: level, format: format, password: password,
+            preserveMetadata: true, threadLimit: threadLimit
+        )
+        var args = baseArguments(format: format, options: options, splitSize: nil)
+        args.append(output.path)
+        args.append(tarFile.path)
+        let result = runProcess(
+            binary, args, currentDirectory: tarFile.deletingLastPathComponent()
+        ) { _ in !Task.isCancelled }
+        guard result.status == 0 else {
+            throw ArchiveEngineError.creationFailed(
+                result.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+            )
+        }
+    }
+
     /// 打包本地文件/目录到目标压缩包。progress 在后台线程回传 0.0~1.0。
     /// splitSize 非 nil 时分卷压缩（如 "100m"，仅对单步格式生效）。
     ///
@@ -171,7 +290,8 @@ public enum SevenZipWriter {
         }
 
         // 两步格式：先 tar 到临时目录（进度 0~0.7），再压缩为最终格式（0.7~1.0）
-        let tarFirst = options.format == .tgz || options.format == .txz || options.format == .tzst
+        let tarFirst = options.format == .tgz || options.format == .tbz2
+            || options.format == .txz || options.format == .tzst
         let stepBase: Double = tarFirst ? 0.7 : 0.0
         let stepScale: Double = tarFirst ? 0.3 : 1.0
         var finalTarURL: URL?
@@ -185,8 +305,11 @@ public enum SevenZipWriter {
             // 内层 tar 用确定性命名："x.tar.gz" 去掉 .gz 得 "x.tar"（gzip/xz 单文件容器按此名记录条目）
             let base = destination.deletingPathExtension().lastPathComponent
             let innerName = base.hasSuffix(".tar") ? base : base + ".tar"
-            let tarURL = fm.temporaryDirectory.appendingPathComponent(innerName)
-            finalTarURL = tarURL
+            let stagingDir = fm.temporaryDirectory
+                .appendingPathComponent("afz-tarFirst-\(UUID().uuidString)", isDirectory: true)
+            try fm.createDirectory(at: stagingDir, withIntermediateDirectories: true)
+            finalTarURL = stagingDir
+            let tarURL = stagingDir.appendingPathComponent(innerName)
             var tarArgs = baseArgs(typeOverride: ["-ttar"])
             tarArgs.append(tarURL.path)
             tarArgs.append("@\(listFile.path)")
@@ -250,7 +373,7 @@ public enum SevenZipWriter {
 
     /// TAR / TAR.GZ / TAR.XZ / TAR.ZST：pax 扩展头可直接承载扩展属性，无需 __MACOSX。
     static func isTarFamily(_ format: ArchiveFormat) -> Bool {
-        format == .tar || format == .tgz || format == .txz || format == .tzst
+        format == .tar || format == .tgz || format == .tbz2 || format == .txz || format == .tzst
     }
 
     private static func typeSwitch(_ format: ArchiveFormat) -> [String] {
@@ -259,6 +382,7 @@ public enum SevenZipWriter {
         case .sevenZip: return ["-t7z"]
         case .tar: return ["-ttar"]
         case .tgz: return ["-tgzip"]
+        case .tbz2: return ["-tbzip2"]
         case .txz: return ["-txz"]
         case .tzst: return ["-tzst"]
         default: return ["-tzip"]
@@ -336,10 +460,14 @@ public enum SevenZipWriter {
         // 需要二次处理（压缩 / 分卷）时先写临时 tar，避免在目标路径留下中间产物
         let needsStaging = compresses || chunk != nil
         let base = destination.deletingPathExtension().lastPathComponent
-        let tarURL = needsStaging
-            ? fm.temporaryDirectory.appendingPathComponent("afz-metatar-\(UUID().uuidString)-\(base).tar")
-            : destination
-        defer { if needsStaging { try? fm.removeItem(at: tarURL) } }
+        let innerName = base.hasSuffix(".tar") ? base : base + ".tar"
+        // 临时目录唯一、但文件名稳定：gzip/xz 这类单文件容器会把内层 tar 的
+        // 文件名记成包内条目名，保存后不能让它变成一串随机 UUID。
+        let stagingDir = fm.temporaryDirectory
+            .appendingPathComponent("afz-metatar-\(UUID().uuidString)", isDirectory: true)
+        if needsStaging { try? fm.createDirectory(at: stagingDir, withIntermediateDirectories: true) }
+        let tarURL = needsStaging ? stagingDir.appendingPathComponent(innerName) : destination
+        defer { if needsStaging { try? fm.removeItem(at: stagingDir) } }
 
         let total = max(1, countEntries(names: names, workDir: workDir))
         let tarSpan = compresses ? 0.7 : 0.98

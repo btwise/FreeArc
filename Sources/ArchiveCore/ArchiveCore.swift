@@ -64,6 +64,7 @@ public struct ArchiveFormat: Hashable, Sendable, CustomStringConvertible {
     public static let rar = ArchiveFormat("RAR")
     public static let tar = ArchiveFormat("TAR")
     public static let tgz = ArchiveFormat("TAR.GZ")
+    public static let tbz2 = ArchiveFormat("TAR.BZ2")
     public static let txz = ArchiveFormat("TAR.XZ")
     public static let tzst = ArchiveFormat("TAR.ZST")
     public static let dmg = ArchiveFormat("DMG")
@@ -381,29 +382,55 @@ public enum ArchiveEditCapability: Equatable, Sendable {
 
 /// 包内编辑的适用范围。
 ///
-/// 保存修改的做法是「解出未改动条目 → 重新打包 → 原子替换原文件」，而写出器只产出 ZIP。
-/// 因此只有 ZIP 家族容器能进入编辑态：对 7Z / TAR / RAR / 磁盘映像套用同一条路径，
-/// 会把原文件内容原地换成 ZIP（扩展名不变），等同于损坏用户文件。
-/// 分卷包的产物是物理切分文件，重写会打乱卷结构，同样只读。
+/// 保存修改的做法是「解出未改动条目 → 按原格式重新打包 → 原子替换原文件」。
+/// 写出器由 7zz 内核承担，因此凡是 7zz 能**创建**的容器都可写回：
+/// ZIP 家族（含 JAR/APK/WAR）、7Z、TAR 及 TAR.GZ/BZ2/XZ/ZST。
+///
+/// 明确只读的四类：
+/// · RAR——7zz 只能解不能压（专有算法），回写会把包换成别的格式；
+/// · 磁盘映像 / 单文件压缩体 / CAB·WIM 等——不是「多条目容器」，重建会改变语义；
+/// · 分卷包——产物是物理切分文件，重写会打乱卷结构；
+/// · 未解锁的加密包——没有密码无法解出原条目。
 public enum ArchiveEditPolicy {
-    /// 允许编辑的扩展名：ZIP 容器，以及 JAR/APK 这类以 ZIP 为容器的包。
-    public static let editableExtensions: Set<String> = ["zip", "zipx", "jar", "apk", "war"]
+    /// 允许编辑的扩展名（写回时保持原格式，不做格式转换）。
+    public static let editableExtensions: Set<String> = [
+        "zip", "zipx", "jar", "apk", "war",
+        "7z", "tar", "tgz", "tar.gz", "tbz2", "tar.bz2", "txz", "tar.xz", "tzst", "tar.zst",
+    ]
+
+    /// 从文件名解析写回目标格式；nil = 该格式不可写回。
+    public static func rewritableFormat(for url: URL) -> ArchiveFormat? {
+        let name = url.lastPathComponent.lowercased()
+        if name.hasSuffix(".tar.gz") { return .tgz }
+        if name.hasSuffix(".tar.bz2") { return .tbz2 }
+        if name.hasSuffix(".tar.xz") { return .txz }
+        if name.hasSuffix(".tar.zst") { return .tzst }
+        switch url.pathExtension.lowercased() {
+        case "zip", "zipx", "jar", "apk", "war": return .zip
+        case "7z": return .sevenZip
+        case "tar": return .tar
+        case "tgz": return .tgz
+        case "tbz2": return .tbz2
+        case "txz": return .txz
+        case "tzst": return .tzst
+        default: return nil
+        }
+    }
 
     public static func capability(
         url: URL?,
         format: ArchiveFormat?,
         isEncrypted: Bool
     ) -> ArchiveEditCapability {
-        guard let url, let format else { return .readOnly("未打开压缩包") }
-        if isEncrypted { return .readOnly("加密压缩包暂不支持修改") }
+        guard let url else { return .readOnly("未打开压缩包") }
+        if isEncrypted { return .readOnly("加密压缩包请先解锁后再修改") }
         if ArchiveVolume.formatExtension(for: url) != nil {
             return .readOnly("分卷压缩包暂不支持修改")
         }
-        let ext = url.pathExtension.lowercased()
-        guard format == .zip, editableExtensions.contains(ext) else {
-            return .readOnly("\(format.rawValue) 格式暂不支持修改")
-        }
-        return .editable
+        if rewritableFormat(for: url) != nil { return .editable }
+        let label = format?.rawValue ?? (url.pathExtension.uppercased())
+        if format == .rar { return .readOnly("RAR 格式暂不支持修改") }
+        return .readOnly("\(label) 格式暂不支持修改")
     }
 
     /// 包内是否存在 JAR/APK 的数字签名文件：改动内容会让原有签名失效，

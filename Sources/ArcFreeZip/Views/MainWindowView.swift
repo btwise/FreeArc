@@ -977,15 +977,19 @@ struct TopBar: View {
 
             ZStack(alignment: .topTrailing) {
                 CircleIconButton(
-                    systemName: "square.and.arrow.down",
+                    systemName: !isCreate && browser.externalEditCountAcrossLayers > 0
+                        ? "square.and.arrow.down.fill" : "square.and.arrow.down",
                     help: isCreate
                         ? "保存为压缩包"
                         : (browser.isSaving ? "正在保存修改…"
-                           : (browser.editBlockedReason.map { "另存副本（\($0)）" } ?? "保存修改后的压缩包")),
-                    // 创建工作台有待打包内容时保存按钮绿色高亮（语义色，黑白体系中的行动色）
+                           : (browser.externalEditCountAcrossLayers > 0
+                              ? "保存修改（含 \(browser.externalEditCountAcrossLayers) 个外部编辑的文件）"
+                              : (browser.editBlockedReason.map { "另存副本（\($0)）" } ?? "保存修改后的压缩包"))),
+                    // 创建工作台待打包 → 绿色；外部编辑待写回 → 琥珀橙，顶栏一眼可见
                     overrideColor: isCreate && !browser.creationItems.isEmpty
                         ? Color(red: 0.13, green: 0.72, blue: 0.38)
-                        : nil
+                        : (!isCreate && browser.externalEditCountAcrossLayers > 0
+                           ? Color(red: 0.96, green: 0.60, blue: 0.12) : nil)
                 ) {
                     if isCreate {
                         browser.showsCreationOptions = true
@@ -993,7 +997,7 @@ struct TopBar: View {
                         browser.saveArchive()
                     }
                 }
-                if !isCreate && browser.hasPendingChanges {
+                if !isCreate && browser.hasPendingChangesAcrossLayers {
                     // 有未保存修改的标记点：琥珀橙（黑白体系中的语义提醒色，与创建模式保存绿色行动色同体系）
                     Circle()
                         .fill(Color(red: 0.96, green: 0.60, blue: 0.12))
@@ -1457,6 +1461,9 @@ struct EntryListCard: View {
                                           browser.canEnterNested(node) {
                                     // 嵌套压缩包浏览：双击包内压缩包条目进入其内部
                                     browser.enterNested(node)
+                                } else if NSEvent.modifierFlags.contains(.option), browser.isEditable {
+                                    // Option+双击：用关联应用打开，保存后写回压缩包
+                                    browser.openForEditing(node)
                                 } else {
                                     // 普通文件：双击弹出系统预览窗口（与空格一致）
                                     browser.previewNode(node)
@@ -1481,6 +1488,10 @@ struct EntryListCard: View {
                                 Button("解压所选…") { browser.extractSelected() }
                                     .disabled(browser.isExtracting)
                                     .disabled(browser.selectedPaths.isEmpty)
+                                if !node.isDirectory {
+                                    Button("用关联应用打开（编辑后写回）") { browser.openForEditing(node) }
+                                        .disabled(!browser.isEditable || browser.isPendingDeletion(node.path))
+                                }
                                 // 重命名（右键 → 重命名 → 输入新名 → 保存落盘）；文件与文件夹均可
                                 Button("重命名…") { browser.beginRenameEntry(at: node.path) }
                                     .disabled(!browser.isEditable || browser.isPendingDeletion(node.path))
@@ -1704,6 +1715,8 @@ struct SearchResultRow: View {
             Button("定位到所在文件夹") { browser.locateEntry(node.path) }
             if !node.isDirectory {
                 Button("打开预览") { browser.previewNode(node) }
+                Button("用关联应用打开（编辑后写回）") { browser.openForEditing(node) }
+                    .disabled(!browser.isEditable || browser.isPendingDeletion(node.path))
             }
             Divider()
             Button("解压所选…") { browser.extractSelected() }

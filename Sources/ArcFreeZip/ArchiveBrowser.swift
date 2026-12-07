@@ -97,22 +97,36 @@ final class ArchiveBrowser {
     private(set) var pendingAddSources: [String: URL] = [:]
     private(set) var editHistory = EditHistory()
 
-    /// 包内编辑能力：只有 ZIP 家族且未加密、非分卷时开放（判定集中在 ArchiveCore）。
+    /// 包内编辑能力：设置总开关 + 可写回格式 + 已解锁 + 非分卷（判定集中在 ArchiveCore）。
     var editCapability: ArchiveEditCapability {
-        guard state == .loaded, layerStack.isEmpty else {
+        guard AppSettings.inPlaceEditingEnabled else {
+            return .readOnly("已在设置中关闭包内修改")
+        }
+        guard state == .loaded else {
             return .readOnly("正在处理，完成后再编辑")
         }
         guard !isExtracting, !isSaving else {
             return .readOnly(isSaving ? "正在保存修改…" : "正在解压，完成后再编辑")
         }
+        // 逐层回写要求整条链都能写回、且每层都已解锁；
+        // 否则改完内层才在写回上层时失败，不如提前禁掉并说明原因。
+        for layer in layerStack {
+            guard let layerURL = layer.archiveFileURL,
+                  ArchiveEditPolicy.rewritableFormat(for: layerURL) != nil else {
+                return .readOnly("上层压缩包格式不支持写回，无法保存内层修改")
+            }
+            if layer.isEncrypted && !layer.isUnlocked {
+                return .readOnly("上层压缩包尚未解锁，无法保存内层修改")
+            }
+        }
         return ArchiveEditPolicy.capability(
-            url: url,
+            url: activeArchiveFileURL,
             format: summary?.format,
-            isEncrypted: isArchiveEncrypted || (summary?.hasEncryptedEntries ?? false)
+            isEncrypted: isBrowseLocked
         )
     }
 
-    /// 当前是否允许包内编辑（浏览态、非嵌套、可编辑格式）。
+    /// 当前是否允许包内编辑（浏览态，当前层与整条上层链均可写回）。
     var isEditable: Bool { editCapability == .editable }
     var canUndoEdit: Bool { !editHistory.undo.isEmpty && !isSaving }
     var canRedoEdit: Bool { !editHistory.redo.isEmpty && !isSaving }
@@ -257,6 +271,14 @@ final class ArchiveBrowser {
     private nonisolated(unsafe) var terminateObserver: (any NSObjectProtocol)?
 
     init() {
+        let monitor = ExternalEditMonitor(rootURL: artifactRoot)
+        monitor.onChange = { [weak self] changes in
+            guard let self else { return }
+            for (path, url) in changes where !self.pendingDeletions.contains(path) {
+                self.externalEdits[path] = url
+            }
+        }
+        editMonitor = monitor
         // 应用退出时卸载当前 DMG 挂载卷（正常退出路径；崩溃路径由挂载注册表兜底）
         terminateObserver = NotificationCenter.default.addObserver(
             forName: NSApplication.willTerminateNotification,
@@ -327,6 +349,8 @@ final class ArchiveBrowser {
         pendingDeletions = []
         pendingRenames = [:]
         pendingAddSources = [:]
+        externalEdits = [:]
+        editMonitor?.unwatchAll()
         editHistory = EditHistory()
         self.url = url
         volumeLayout = [:]
@@ -752,6 +776,40 @@ final class ArchiveBrowser {
         let volumeCanvasSize: CGSize?
         /// 进入内层前的视图模式（内层可能切换成图标视图，返回时还原）。
         let viewMode: ViewMode
+
+        // MARK: 逐层回写所需状态
+
+        /// 该层包文件在磁盘上的位置：最外层 = 用户打开的真实包；内层 = 嵌套会话解出的临时包。
+        /// 保存时逐层写回这个路径，最后一层才落到真实文件。
+        let archiveFileURL: URL?
+        /// 从该层进入下一层时双击的条目路径。保存时内层产物要覆盖回父层的这个条目。
+        let enteredEntryPath: String?
+        /// 该层被外部应用改动的条目 → 临时文件（切层时换出，返回时恢复）。
+        let externalEdits: [String: URL]
+        /// 该层的预览产物缓存（按层换出，避免同名路径串层、避免被内层 LRU 误淘汰）。
+        let artifactCache: [String: (url: URL, directory: URL)]
+        let artifactOrder: [String]
+    }
+
+    /// 逐层写回计划：一层压缩包一条，按「最内层 → … → 最外层」排列。
+    /// 所有数据在主线程快照好，后台只按计划执行，不再回读浏览器活动状态。
+    private struct LayerSavePlan: @unchecked Sendable {
+        let fileURL: URL
+        let format: ArchiveFormat
+        let password: String?
+        let reader: (any ArchiveReading)?
+        let root: ArchiveNode
+        let deletions: Set<String>
+        let renames: [String: String]
+        let addSources: [String: URL]
+        let editedSources: [String: URL]
+        let keptFiles: [String]
+        let keptDirs: [String]
+        let addedDirs: [String]
+        /// 子层包在本层内的条目路径：子层重打包后覆盖回这个条目。
+        let childEntryPath: String?
+        /// 只有最外层写回真实磁盘文件；内层写回的是嵌套会话里的临时包。
+        let overwriteRealFile: Bool
     }
 
     /// 嵌套层栈（空 = 当前层就是最外层）。reader/root/currentPath 等活动字段永远表示栈顶之上的当前层，
@@ -768,6 +826,12 @@ final class ArchiveBrowser {
 
     var isNestedBrowsing: Bool { !layerStack.isEmpty }
 
+    /// 当前层包文件在磁盘上的位置：最外层 = 用户打开的真实包；内层 = 嵌套会话解出的临时包。
+    /// 编辑能力判定与逐层写回都以它为准（不能用最外层的 url，否则内层会被误判为只读）。
+    var activeArchiveFileURL: URL? {
+        isNestedBrowsing ? currentNestedFileURL : url
+    }
+
     /// 当前层显示名（窗口标题 / 包名面包屑首段 / 详情面板）：嵌套时 = 内层包文件名。
     var activeLayerName: String {
         isNestedBrowsing ? currentLayerTitle : displayName
@@ -779,7 +843,9 @@ final class ArchiveBrowser {
         return layerStack.map(\.title) + [currentLayerTitle]
     }
 
-    private func captureLayerSnapshot(title: String) -> ArchiveLayerSnapshot {
+    private func captureLayerSnapshot(
+        title: String, archiveFileURL: URL?, enteredEntryPath: String?
+    ) -> ArchiveLayerSnapshot {
         ArchiveLayerSnapshot(
             reader: reader, summary: summary, root: root, state: state,
             currentPath: currentPath, history: history, historyIndex: historyIndex,
@@ -790,7 +856,10 @@ final class ArchiveBrowser {
             pendingRenames: pendingRenames, pendingAddSources: pendingAddSources,
             editHistory: editHistory,
             volumeLayout: volumeLayout, volumeBackground: volumeBackground,
-            volumeCanvasSize: volumeCanvasSize, viewMode: viewMode
+            volumeCanvasSize: volumeCanvasSize, viewMode: viewMode,
+            archiveFileURL: archiveFileURL, enteredEntryPath: enteredEntryPath,
+            externalEdits: externalEdits,
+            artifactCache: artifactCache, artifactOrder: artifactOrder
         )
     }
 
@@ -823,8 +892,12 @@ final class ArchiveBrowser {
     func enterNested(_ node: ArchiveNode) {
         guard canEnterNested(node), let currentReader = reader,
               state == .loaded, !isExtracting, !isSaving else { return }
-        let snapshot = captureLayerSnapshot(title: currentLayerTitle)
         let entryPath = node.path
+        let snapshot = captureLayerSnapshot(
+            title: currentLayerTitle,
+            archiveFileURL: activeArchiveFileURL,
+            enteredEntryPath: entryPath
+        )
         let entryName = node.name
         let outerPassword = isArchiveUnlocked ? unlockedPassword : nil
         let sessionDir = makeNestedSessionDirectory()
@@ -885,7 +958,11 @@ final class ArchiveBrowser {
         guard !isNestedBrowsing, !isCreatingArchive,
               state == .loaded || state == .empty,
               FileManager.default.fileExists(atPath: url.path) else { return }
-        let snapshot = captureLayerSnapshot(title: creationDisplayName)
+        let snapshot = captureLayerSnapshot(
+            title: creationDisplayName,
+            archiveFileURL: activeArchiveFileURL,
+            enteredEntryPath: nil
+        )
         state = .loading
         workMode = .browse
         selectedPaths = []
@@ -982,6 +1059,12 @@ final class ArchiveBrowser {
         pendingRenames = [:]
         pendingAddSources = [:]
         editHistory = EditHistory()
+        // 逐层回写：当前层的编辑状态已随快照压栈，内层从干净状态开始。
+        // 预览产物只换出引用、不删磁盘目录——外层快照仍持有这些 URL，返回时要恢复。
+        externalEdits = [:]
+        editMonitor?.unwatchAll()
+        artifactCache = [:]
+        artifactOrder = []
         // 只有嵌套会话临时目录里解出的文件才允许在返回时清理。
         // 【重大事故修复 2026-11-05】创建工作台双击磁盘文件进入时，这里曾无条件记录磁盘原文件，
         // 返回时 deletingLastPathComponent() 会算出该文件所在的真实目录（如 ~/Documents）
@@ -1013,14 +1096,33 @@ final class ArchiveBrowser {
         guard !layerStack.isEmpty, !isExtracting, !isSaving else { return }
         let target = max(0, min(depth ?? layerStack.count - 1, layerStack.count - 1))
         closeCurrentReader()
+
+        // 收集所有被退出层的临时包目录：当前层 + 被跳过的中间层。
+        // 只清嵌套会话内的路径——磁盘原文件/真实目录绝不能碰。
+        var retiredDirs: [URL] = []
+        if let nested = currentNestedFileURL,
+           Self.nestedTempFileIfOwned(nested, sessionRoot: nestingDirectory) != nil {
+            retiredDirs.append(nested.deletingLastPathComponent())
+        }
         var restoring: ArchiveLayerSnapshot?
         while layerStack.count > target {
             restoring = layerStack.removeLast()
-            // 被跳过的中间层（弹出但不恢复）同样释放 reader
-            if layerStack.count > target, let skipped = restoring?.reader {
-                skipped.close()
+            if layerStack.count > target, let skipped = restoring {
+                // 被跳过的中间层（弹出但不恢复）：释放 reader、回收其编辑产物与临时包。
+                skipped.reader?.close()
+                for entry in skipped.artifactCache.values {
+                    try? FileManager.default.removeItem(at: entry.directory)
+                }
+                if let file = skipped.archiveFileURL,
+                   Self.nestedTempFileIfOwned(file, sessionRoot: nestingDirectory) != nil {
+                    retiredDirs.append(file.deletingLastPathComponent())
+                }
             }
         }
+        for dir in retiredDirs {
+            try? FileManager.default.removeItem(at: dir)
+        }
+
         guard let s = restoring else { return }
         reader = s.reader
         summary = s.summary
@@ -1040,13 +1142,23 @@ final class ArchiveBrowser {
         workMode = s.workMode
         currentLayerTitle = s.title
         state = s.state
-        // 清理被退出的内层包临时文件（连同暂存目录）——只清我们解出的临时文件，
-        // 非嵌套会话目录内的路径一律拒绝（磁盘原文件/真实目录绝不能碰）
-        if let nested = currentNestedFileURL,
-           Self.nestedTempFileIfOwned(nested, sessionRoot: nestingDirectory) != nil {
-            try? FileManager.default.removeItem(at: nested.deletingLastPathComponent())
+
+        // 逐层回写：恢复目标层的编辑状态与预览产物，并重新挂上外部编辑监控。
+        externalEdits = s.externalEdits
+        artifactCache = s.artifactCache
+        artifactOrder = s.artifactOrder
+        editMonitor?.unwatchAll()
+        for (path, url) in externalEdits {
+            editMonitor?.watch(entryPath: path, url: url)
         }
-        currentNestedFileURL = nil
+        // 目标层若本身是内层包，恢复它的临时包路径；回到最外层则置空。
+        if let file = s.archiveFileURL,
+           Self.nestedTempFileIfOwned(file, sessionRoot: nestingDirectory) != nil {
+            currentNestedFileURL = file
+        } else {
+            currentNestedFileURL = nil
+        }
+
         volumeLayout = s.volumeLayout
         volumeBackground = s.volumeBackground
         volumeCanvasSize = s.volumeCanvasSize
@@ -1065,6 +1177,10 @@ final class ArchiveBrowser {
         }
         currentNestedFileURL = nil
         for layer in layerStack.reversed() {
+            // 逐层回写：快照里换出的预览产物目录随层一起回收。
+            for entry in layer.artifactCache.values {
+                try? FileManager.default.removeItem(at: entry.directory)
+            }
             layer.reader?.close()
         }
         layerStack = []
@@ -1527,6 +1643,8 @@ final class ArchiveBrowser {
         pendingDeletions = []
         pendingRenames = [:]
         pendingAddSources = [:]
+        externalEdits = [:]
+        editMonitor?.unwatchAll()
         editHistory = EditHistory()
         savePhase = nil
         volumeLayout = [:]
@@ -1615,7 +1733,22 @@ final class ArchiveBrowser {
     var isSearching: Bool { !searchText.isEmpty }
 
     var hasPendingChanges: Bool {
-        !pendingDeletions.isEmpty || !pendingRenames.isEmpty || !pendingAddSources.isEmpty
+        !pendingDeletions.isEmpty || !pendingRenames.isEmpty
+            || !pendingAddSources.isEmpty || !externalEdits.isEmpty
+    }
+
+    /// 整条嵌套链（含当前层）是否有未保存修改。
+    /// 顶栏保存按钮靠它区分「逐层写回」与「另存副本」，嵌套时不能只看当前层。
+    var hasPendingChangesAcrossLayers: Bool {
+        hasPendingChanges || layerStack.contains { layer in
+            !layer.pendingDeletions.isEmpty || !layer.pendingRenames.isEmpty
+                || !layer.pendingAddSources.isEmpty || !layer.externalEdits.isEmpty
+        }
+    }
+
+    /// 整条链上被外部应用改过的文件总数（顶栏保存按钮的写回数量提示）。
+    var externalEditCountAcrossLayers: Int {
+        externalEdits.count + layerStack.reduce(0) { $0 + $1.externalEdits.count }
     }
 
     /// 分栏视图的层级数据：从根到当前路径的每一列（含每列选中项）。
@@ -1965,6 +2098,13 @@ final class ArchiveBrowser {
         .appendingPathComponent("afz-preview-artifacts")
     private static let artifactLimit = 8
 
+    /// 用关联应用打开后，被外部改动的包内条目 → 临时文件 URL（保存时从这里取新内容）。
+    private(set) var externalEdits: [String: URL] = [:]
+
+    /// FSEvents + 定时兜底监控：临时文件一被外部应用写入就提醒保存。
+    /// @Observable 类不能用 lazy 存储，改在 init 里创建。
+    private var editMonitor: ExternalEditMonitor?
+
     /// 当前可预览的单个文件：优先取选中项，其次取唯一选中路径。
     var quickLookEntry: ArchiveEntry? {
         if let entry = previewEntry { return entry }
@@ -2007,7 +2147,11 @@ final class ArchiveBrowser {
 
     private func evictArtifactsIfNeeded() {
         while artifactOrder.count > Self.artifactLimit {
-            let oldest = artifactOrder.removeFirst()
+            // 正在给外部应用编辑的产物不能被 LRU 淘汰——文件一删，改动就找不回来了
+            guard let index = artifactOrder.firstIndex(where: {
+                !externalEdits.keys.contains($0) && !(editMonitor?.watchedPaths.contains($0) ?? false)
+            }) else { break }
+            let oldest = artifactOrder.remove(at: index)
             if let entry = artifactCache.removeValue(forKey: oldest) {
                 try? FileManager.default.removeItem(at: entry.directory)
             }
@@ -2054,6 +2198,46 @@ final class ArchiveBrowser {
             return
         }
         openQuickLook(entry: entry, toggle: false)
+    }
+
+    /// 用系统关联应用打开包内文件：解出到预览产物目录 → 交给默认应用 → 盯住临时文件变化。
+    /// 用户在应用里保存后，顶栏保存按钮亮起，点一下即按原格式写回压缩包。
+    /// 右键菜单与 Option+双击都走这里；普通双击仍保持原来的 Quick Look 预览。
+    func openForEditing(_ node: ArchiveNode) {
+        guard AppSettings.inPlaceEditingEnabled else {
+            presentFailure(.operation(
+                "无法编辑包内文件",
+                "已在设置中关闭「允许包内修改文件内容」。",
+                hints: ["设置 → 通用 → 浏览 → 打开该开关"]
+            ))
+            return
+        }
+        guard isEditable, !node.isDirectory, !node.isPendingAdd,
+              !isPendingDeletion(node.path), let entry = node.entry else { return }
+        if !selectedPaths.contains(node.path) { selectedPaths = [node.path] }
+
+        Task { @MainActor in
+            guard let url = await previewArtifact(for: entry) else {
+                NSSound.beep()
+                return
+            }
+            guard NSWorkspace.shared.urlForApplication(toOpen: url) != nil else {
+                presentFailure(.operation(
+                    "无法打开该文件",
+                    "系统找不到可以打开「\(entry.name)」的应用。",
+                    hints: ["可先解压到 Finder 再选择其他应用打开"]
+                ))
+                return
+            }
+            editMonitor?.watch(entryPath: entry.path, url: url)
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    /// 放弃某个条目的外部改动（撤销编辑态时调用）。
+    func discardExternalEdit(path: String) {
+        externalEdits.removeValue(forKey: path)
+        editMonitor?.unwatch(entryPath: path)
     }
 
     /// 创建工作台的双击预览：条目是磁盘上的真实文件，直接交给 Quick Look。
@@ -2537,109 +2721,244 @@ final class ArchiveBrowser {
         }
     }
 
-    /// 保存修改后的压缩包：把未删除项重写为新 zip 并替换原文件，随后重新打开。
+    /// 从当前层到最外层构建写回计划；任一层格式不可写回则返回 nil（UI 已提前拦截）。
+    private func buildLayerSavePlans() -> [LayerSavePlan]? {
+        guard let activeURL = activeArchiveFileURL,
+              ArchiveEditPolicy.rewritableFormat(for: activeURL) != nil,
+              let currentReader = reader else { return nil }
+
+        func makePlan(
+            _ fileURL: URL, _ layerReader: (any ArchiveReading)?, _ layerRoot: ArchiveNode,
+            deletions: Set<String>, renames: [String: String], addSources: [String: URL],
+            editedSources: [String: URL], password: String?,
+            childEntryPath: String?, overwriteRealFile: Bool
+        ) -> LayerSavePlan? {
+            guard let format = ArchiveEditPolicy.rewritableFormat(for: fileURL) else { return nil }
+            let keptFiles = collectFilePaths(in: layerRoot) {
+                !deletions.contains($0.path) && !$0.isPendingAdd
+            }
+            let keptDirs = collectDirectoryPaths(in: layerRoot) {
+                !deletions.contains($0.path) && !$0.isPendingAdd
+            }
+            let addedDirs = collectDirectoryPaths(in: layerRoot) { $0.isPendingAdd }
+            return LayerSavePlan(
+                fileURL: fileURL, format: format, password: password, reader: layerReader,
+                root: layerRoot, deletions: deletions, renames: renames, addSources: addSources,
+                editedSources: editedSources, keptFiles: keptFiles, keptDirs: keptDirs,
+                addedDirs: addedDirs, childEntryPath: childEntryPath,
+                overwriteRealFile: overwriteRealFile
+            )
+        }
+
+        var plans: [LayerSavePlan] = []
+        guard let current = makePlan(
+            activeURL, currentReader, root,
+            deletions: pendingDeletions, renames: pendingRenames, addSources: pendingAddSources,
+            editedSources: externalEdits,
+            password: isArchiveUnlocked ? unlockedPassword : nil,
+            childEntryPath: nil, overwriteRealFile: layerStack.isEmpty
+        ) else { return nil }
+        plans.append(current)
+
+        // layerStack 栈底 = 最外层、栈顶 = 当前层的父层；倒序追加得到「内 → 外」。
+        for (offset, layer) in layerStack.reversed().enumerated() {
+            guard let layerURL = layer.archiveFileURL,
+                  let plan = makePlan(
+                      layerURL, layer.reader, layer.root,
+                      deletions: layer.pendingDeletions, renames: layer.pendingRenames,
+                      addSources: layer.pendingAddSources, editedSources: layer.externalEdits,
+                      password: layer.isUnlocked ? layer.unlockedPassword : nil,
+                      childEntryPath: layer.enteredEntryPath,
+                      overwriteRealFile: offset == layerStack.count - 1
+                  ) else { return nil }
+            plans.append(plan)
+        }
+        return plans
+    }
+
+    /// 保存修改后的压缩包：解出未改动条目 + 应用外部编辑/改名/增删 → 按**原格式**重写并替换。
+    /// 嵌套时从最内层逐层向外写回：内层产物覆盖回父层对应条目，最后一层落到真实文件。
     /// 无修改时回退为"另存副本"。
     func saveArchive() {
-        guard let url else { return }
-        guard hasPendingChanges else {
+        guard let outerURL = url, activeArchiveFileURL != nil else { return }
+        guard hasPendingChangesAcrossLayers else {
             saveCopy()
             return
         }
-        guard !isSaving, let reader else { return }
-        // 格式闸：写出器只产 ZIP。UI 已按能力禁用编辑，这里是最后一道防线——
-        // 宁可不保存，也不能把 7Z/TAR/磁盘映像原地换成 ZIP 内容。
-        guard case .editable = editCapability else {
+        guard !isSaving else { return }
+        // 格式闸：UI 已按能力禁用编辑，这里是最后一道防线——绝不把 RAR/映像换成别的格式。
+        guard case .editable = editCapability,
+              let plans = buildLayerSavePlans() else {
             presentFailure(.operation("无法保存修改", editBlockedReason ?? "当前压缩包暂不支持修改"))
             return
         }
-        // 只读文件预检：文件系统层面写不进（如外部拷入的 r--r--r--），
-        // 提前给出可操作的解锁选项，而不是让底层报一句误导性的"没有权限"
-        if !FileManager.default.isWritableFile(atPath: url.path) {
+        // 只读文件预检：只查最外层真实文件（内层都在临时目录，必然可写）。
+        if !FileManager.default.isWritableFile(atPath: outerURL.path) {
             presentReadOnlySavePrompt()
             return
         }
-        // JAR/APK 数字签名：改动内容后原签名必然失效，保存前明确告知
-        let ext = url.pathExtension.lowercased()
-        if (ext == "jar" || ext == "apk" || ext == "war"),
-           ArchiveEditPolicy.containsPackageSignature(paths: reader.entries.map(\.path)),
-           !confirmBrokenPackageSignature() {
-            return
+        // 任意一层是 JAR/APK/WAR 且带签名：改动后签名必然失效，弹一次确认。
+        let touchesSignedPackage = plans.contains { plan in
+            let ext = plan.fileURL.pathExtension.lowercased()
+            guard ext == "jar" || ext == "apk" || ext == "war" else { return false }
+            return ArchiveEditPolicy.containsPackageSignature(
+                paths: plan.reader?.entries.map(\.path) ?? []
+            )
         }
+        if touchesSignedPackage, !confirmBrokenPackageSignature() { return }
+
         isSaving = true
-        savePhase = "正在解出原有条目…"
-
-        let renames = pendingRenames.filter { !pendingDeletions.contains($0.key) }
-        let addSources = pendingAddSources.filter { !pendingDeletions.contains($0.key) }
-        let keptFiles = collectFilePaths(in: root) {
-            !pendingDeletions.contains($0.path) && !$0.isPendingAdd
-        }
-        let keptDirs = collectDirectoryPaths(in: root) {
-            !pendingDeletions.contains($0.path) && !$0.isPendingAdd
-        }
-        let addedDirs = collectDirectoryPaths(in: root) { $0.isPendingAdd }
-        let sourceURL = url
-
+        let layerCount = plans.count
         Task.detached(priority: .userInitiated) { [weak self] in
             func rebuild() async throws {
-                let staging = FileManager.default.temporaryDirectory
-                    .appendingPathComponent("afz-save-\(UUID().uuidString)")
-                try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: true)
-                defer { try? FileManager.default.removeItem(at: staging) }
-
-                if !keptFiles.isEmpty {
-                    // 复用既有解压管线（含 GBK 文件名还原）；编辑态已排除加密包。
-                    try reader.extract(
-                        paths: keptFiles,
-                        to: staging,
-                        password: nil,
-                        stripCommonPrefix: false,
-                        progress: { _ in }
-                    )
-                }
-                for dir in keptDirs {
-                    try FileManager.default.createDirectory(
-                        at: staging.appendingPathComponent(dir),
-                        withIntermediateDirectories: true
-                    )
-                }
-                // 拖入添加：目录骨架 + 从磁盘源复制文件（不覆盖既有）
-                for dir in addedDirs {
-                    try FileManager.default.createDirectory(
-                        at: staging.appendingPathComponent(dir),
-                        withIntermediateDirectories: true
-                    )
-                }
                 let fm = FileManager.default
-                for (path, source) in addSources {
-                    let dest = staging.appendingPathComponent(path)
-                    try fm.createDirectory(
-                        at: dest.deletingLastPathComponent(),
-                        withIntermediateDirectories: true
+                var childOutput: URL?
+                // 每层产物要留给父层嵌入，不能在循环迭代结束时删；统一到整体结束清理。
+                var outputDirs: [URL] = []
+                defer { for dir in outputDirs { try? fm.removeItem(at: dir) } }
+
+                for (index, plan) in plans.enumerated() {
+                    let renames = plan.renames.filter { !plan.deletions.contains($0.key) }
+                    let addSources = plan.addSources.filter { !plan.deletions.contains($0.key) }
+                    let editedSources = plan.editedSources.filter { !plan.deletions.contains($0.key) }
+                    let layerHasChanges = !plan.deletions.isEmpty || !renames.isEmpty
+                        || !addSources.isEmpty || !editedSources.isEmpty || childOutput != nil
+
+                    // 本层无改动、也没有子层产物要并入：整层原样跳过，避免无意义重压缩。
+                    guard layerHasChanges else {
+                        childOutput = plan.fileURL
+                        continue
+                    }
+
+                    await MainActor.run { [weak self] in
+                        self?.savePhase = layerCount > 1
+                            ? "正在写回第 \(index + 1)/\(layerCount) 层…"
+                            : "正在解出原有条目…"
+                    }
+
+                    let staging = fm.temporaryDirectory
+                        .appendingPathComponent("afz-save-\(UUID().uuidString)")
+                    try fm.createDirectory(at: staging, withIntermediateDirectories: true)
+                    defer { try? fm.removeItem(at: staging) }
+
+                    // 外部改过的条目不重复解压——直接从临时文件取新内容
+                    let filesToExtract = plan.keptFiles.filter { !editedSources.keys.contains($0) }
+                    if !filesToExtract.isEmpty, let layerReader = plan.reader {
+                        // 复用既有解压管线（含 GBK 文件名还原），解锁过的加密包透传密码
+                        try layerReader.extract(
+                            paths: filesToExtract,
+                            to: staging,
+                            password: plan.password,
+                            stripCommonPrefix: false,
+                            progress: { _ in }
+                        )
+                    }
+                    for dir in plan.keptDirs + plan.addedDirs {
+                        try fm.createDirectory(
+                            at: staging.appendingPathComponent(dir),
+                            withIntermediateDirectories: true
+                        )
+                    }
+                    for (path, source) in addSources {
+                        let dest = staging.appendingPathComponent(path)
+                        try fm.createDirectory(
+                            at: dest.deletingLastPathComponent(),
+                            withIntermediateDirectories: true
+                        )
+                        if fm.fileExists(atPath: dest.path) { try fm.removeItem(at: dest) }
+                        try fm.copyItem(at: source, to: dest)
+                    }
+                    for (path, source) in editedSources {
+                        let dest = staging.appendingPathComponent(path)
+                        try fm.createDirectory(
+                            at: dest.deletingLastPathComponent(),
+                            withIntermediateDirectories: true
+                        )
+                        if fm.fileExists(atPath: dest.path) { try fm.removeItem(at: dest) }
+                        try fm.copyItem(at: source, to: dest)
+                    }
+                    // 内层产物覆盖回本层对应条目（用户在本层删了该条目则以删除为准）。
+                    if let child = childOutput, let entryPath = plan.childEntryPath,
+                       !plan.deletions.contains(entryPath) {
+                        let dest = staging.appendingPathComponent(entryPath)
+                        try fm.createDirectory(
+                            at: dest.deletingLastPathComponent(),
+                            withIntermediateDirectories: true
+                        )
+                        if fm.fileExists(atPath: dest.path) { try fm.removeItem(at: dest) }
+                        try fm.copyItem(at: child, to: dest)
+                    }
+                    // 改名：按路径深度从深到浅应用；文件夹改名时整棵子树一起移动。
+                    for (origPath, newName) in renames.sorted(by: { $0.key.count > $1.key.count }) {
+                        guard plan.keptFiles.contains(origPath) || plan.keptDirs.contains(origPath)
+                                || addSources.keys.contains(origPath)
+                                || plan.addedDirs.contains(origPath) else { continue }
+                        let src = staging.appendingPathComponent(origPath)
+                        guard fm.fileExists(atPath: src.path) else { continue }
+                        let dst = src.deletingLastPathComponent().appendingPathComponent(newName)
+                        if fm.fileExists(atPath: dst.path) { try fm.removeItem(at: dst) }
+                        try fm.moveItem(at: src, to: dst)
+                    }
+
+                    await MainActor.run { [weak self] in self?.savePhase = "正在重新打包…" }
+                    // 产物文件名沿用原包名：TAR.GZ/XZ 等两步格式会把「去掉压缩后缀的名字」
+                    // 记成内层 tar 条目名，沿用原名才不会让保存后的面包屑文件名变了。
+                    let outputDir = fm.temporaryDirectory
+                        .appendingPathComponent("afz-out-\(UUID().uuidString)", isDirectory: true)
+                    try fm.createDirectory(at: outputDir, withIntermediateDirectories: true)
+                    outputDirs.append(outputDir) // 不在本层迭代结束删除：output 要供父层嵌入
+                    let output = outputDir.appendingPathComponent(plan.fileURL.lastPathComponent)
+                    let level = AppSettings.defaultCreationLevel
+                    let cores = ProcessorPreference.maximumCores
+                    if plan.format == .tgz || plan.format == .tbz2
+                        || plan.format == .txz || plan.format == .tzst {
+                        // 单文件压缩体：浏览器看到的是「一个内层 tar」，原样重新压缩即可。
+                        let topLevel = (try? fm.contentsOfDirectory(
+                            at: staging, includingPropertiesForKeys: nil)) ?? []
+                        if topLevel.count == 1, topLevel[0].pathExtension.lowercased() == "tar" {
+                            try SevenZipWriter.repackCompressedTar(
+                                topLevel[0], to: output, format: plan.format,
+                                password: plan.password, level: level, threadLimit: cores
+                            )
+                        } else {
+                            try SevenZipWriter.repackDirectory(
+                                staging, to: output, format: plan.format,
+                                password: plan.password, level: level, threadLimit: cores
+                            )
+                        }
+                    } else {
+                        try SevenZipWriter.repackDirectory(
+                            staging, to: output, format: plan.format,
+                            password: plan.password, level: level, threadLimit: cores
+                        )
+                    }
+                    await MainActor.run { [weak self] in self?.savePhase = "正在写入…" }
+                    // 关键：replaceItemAt 会把 withItemAt 的文件「搬走」到目标位置。
+                    // 而 output 还要作为子层产物嵌进父层，不能被搬走——
+                    // 所以要复制一个同目录替身去做原子替换，output 原样留给父层。
+                    let targetDir = plan.fileURL.deletingLastPathComponent()
+                    let swap = targetDir.appendingPathComponent(
+                        ".afz-swap-\(UUID().uuidString)-\(plan.fileURL.lastPathComponent)"
                     )
-                    if fm.fileExists(atPath: dest.path) { try fm.removeItem(at: dest) }
-                    try fm.copyItem(at: source, to: dest)
+                    do {
+                        try fm.copyItem(at: output, to: swap)
+                        if fm.fileExists(atPath: plan.fileURL.path) {
+                            _ = try fm.replaceItemAt(plan.fileURL, withItemAt: swap)
+                        } else if plan.overwriteRealFile {
+                            // 最外层真实文件不能凭空消失，否则说明状态异常，宁可报错
+                            throw ArchiveEngineError.extractionFailed(
+                                "写回目标文件已不存在：\(plan.fileURL.lastPathComponent)"
+                            )
+                        } else {
+                            // 内层临时包若已被清理，直接把替身放到目标位置
+                            try fm.moveItem(at: swap, to: plan.fileURL)
+                        }
+                    } catch {
+                        try? fm.removeItem(at: swap)
+                        throw error
+                    }
+                    childOutput = output // output 未被搬动，供父层嵌入
                 }
-                // 改名：在暂存目录里移动（同卷 rename，零拷贝）；已删除项的改名已在捕获时过滤。
-                // 按路径深度从深到浅应用：先改子项、再改父文件夹，嵌套改名不会丢；
-                // 文件夹改名时整棵子树随目录移动，包内路径前缀同步更新。
-                for (origPath, newName) in renames.sorted(by: { $0.key.count > $1.key.count }) {
-                    guard keptFiles.contains(origPath) || keptDirs.contains(origPath)
-                            || addSources.keys.contains(origPath)
-                            || addedDirs.contains(origPath) else { continue }
-                    let src = staging.appendingPathComponent(origPath)
-                    guard fm.fileExists(atPath: src.path) else { continue }
-                    let dst = src.deletingLastPathComponent().appendingPathComponent(newName)
-                    if fm.fileExists(atPath: dst.path) { try fm.removeItem(at: dst) }
-                    try fm.moveItem(at: src, to: dst)
-                }
-
-                await MainActor.run { [weak self] in self?.savePhase = "正在重新打包…" }
-                let output = FileManager.default.temporaryDirectory
-                    .appendingPathComponent("afz-out-\(UUID().uuidString).zip")
-                try ZipArchiveWriter.packDirectory(staging, to: output)
-
-                await MainActor.run { [weak self] in self?.savePhase = "正在写入原文件…" }
-                _ = try FileManager.default.replaceItemAt(sourceURL, withItemAt: output)
             }
 
             do {
@@ -2648,11 +2967,13 @@ final class ArchiveBrowser {
                     guard let self else { return }
                     self.isSaving = false
                     self.savePhase = nil
-                    self.pendingDeletions = []
-                    self.pendingRenames = [:]
-                    self.pendingAddSources = [:]
-                    self.editHistory = EditHistory()
-                    self.open(url: sourceURL) // 重写后重新加载
+                    let wasNested = !self.layerStack.isEmpty
+                    self.open(url: outerURL) // 重开最外层：内部会丢弃全部嵌套层与临时文件
+                    self.showFlowDoneToast(
+                        message: wasNested
+                            ? "已逐层保存 \(layerCount) 层修改，并重新打开外层包"
+                            : "压缩包修改已保存"
+                    )
                 }
             } catch let error as ArchiveEngineError where error == .passwordRequired {
                 await MainActor.run { [weak self] in
@@ -2660,7 +2981,7 @@ final class ArchiveBrowser {
                     self?.savePhase = nil
                     self?.presentFailure(.operation(
                         "无法保存修改",
-                        "该压缩包含加密条目，当前版本暂不支持改写加密包。",
+                        "解出原条目需要密码，请先解锁压缩包再保存。",
                         hints: ["可先解压出需要的文件，再重新打包"]
                     ))
                 }

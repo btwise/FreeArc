@@ -2,8 +2,8 @@ import Foundation
 import Testing
 @testable import ArchiveCore
 
-/// 包内编辑能力矩阵：只有 ZIP 家族能安全重写，其余格式必须只读；
-/// 加密包与分卷包同样不进编辑态（否则用户改完才在保存时失败）。
+/// 包内编辑能力矩阵：7zz 能创建的容器（ZIP 家族 / 7Z / TAR 系）可写回；
+/// RAR、磁盘映像、单文件压缩体只读；未解锁加密包与分卷包同样不进编辑态。
 struct EditPolicyTests {
 
     private func url(_ name: String) -> URL {
@@ -23,17 +23,46 @@ struct EditPolicyTests {
         ) == .editable)
     }
 
-    @Test("非 ZIP 容器为只读")
-    func nonZipIsReadOnly() {
-        for (name, format) in [("a.7z", ArchiveFormat.sevenZip), ("a.rar", .rar), ("a.tar", .tar), ("a.dmg", .dmg)] {
+    @Test("7Z 与 TAR 系同样可写回")
+    func sevenZipAndTarFamilyAreEditable() {
+        for (name, format) in [
+            ("a.7z", ArchiveFormat.sevenZip),
+            ("a.tar", ArchiveFormat.tar),
+            ("a.tgz", ArchiveFormat.tgz),
+            ("a.tar.gz", ArchiveFormat.tgz),
+            ("a.tbz2", ArchiveFormat.tbz2),
+            ("a.txz", ArchiveFormat.txz),
+            ("a.tzst", ArchiveFormat.tzst),
+        ] {
+            #expect(ArchiveEditPolicy.capability(
+                url: url(name), format: format, isEncrypted: false
+            ) == .editable, "\(name) 应可编辑")
+        }
+    }
+
+    @Test("不可写回的格式为只读")
+    func nonWritableFormatsAreReadOnly() {
+        for (name, format) in [
+            ("a.rar", ArchiveFormat.rar),
+            ("a.dmg", ArchiveFormat.dmg),
+            ("a.cab", ArchiveFormat("CAB")),
+            ("a.gz", ArchiveFormat.tar),
+        ] {
             guard case .readOnly(let reason) = ArchiveEditPolicy.capability(
                 url: url(name), format: format, isEncrypted: false
             ) else {
                 Issue.record("\(name) 不应可编辑")
                 continue
             }
-            #expect(reason.contains(format.rawValue))
+            #expect(!reason.isEmpty)
         }
+    }
+
+    @Test("写回目标格式按扩展名判定")
+    func rewritableFormatUsesExtension() {
+        #expect(ArchiveEditPolicy.rewritableFormat(for: url("a.tar.gz")) == .tgz)
+        #expect(ArchiveEditPolicy.rewritableFormat(for: url("a.tbz2")) == .tbz2)
+        #expect(ArchiveEditPolicy.rewritableFormat(for: url("a.rar")) == nil)
     }
 
     @Test("加密包与分卷包为只读")

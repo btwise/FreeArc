@@ -19,6 +19,8 @@ enum AppSettings {
     static let showAuxiliaryFilesKey = "afz-show-auxiliary-files"
     /// 打开 DMG 时跳过校验（默认关：保留校验以确保映像完整性；开启后挂载更快但不校验 CRC）
     static let dmgSkipVerifyKey = "afz-dmg-skip-verify"
+    /// 允许包内修改文件内容（默认开：双击/右键用关联应用编辑后，顶栏出现保存按钮写回压缩包）
+    static let inPlaceEditingEnabledKey = "afz-inplace-edit-enabled"
     // 悬浮预览（设置窗口 · 通用）
     static let hoverPreviewEnabledKey = "afz-hover-preview-enabled"
     static let hoverVideoEnabledKey = "afz-hover-video-enabled"
@@ -71,6 +73,12 @@ enum AppSettings {
     static var dmgSkipVerify: Bool {
         get { UserDefaults.standard.object(forKey: dmgSkipVerifyKey) as? Bool ?? false }
         set { UserDefaults.standard.set(newValue, forKey: dmgSkipVerifyKey) }
+    }
+
+    /// 是否允许包内修改（设置「通用 → 浏览」；关闭后编辑入口与保存按钮都不可用）。
+    static var inPlaceEditingEnabled: Bool {
+        get { UserDefaults.standard.object(forKey: inPlaceEditingEnabledKey) as? Bool ?? true }
+        set { UserDefaults.standard.set(newValue, forKey: inPlaceEditingEnabledKey) }
     }
 
     // MARK: - 打开方式（通用设置）
