@@ -409,12 +409,15 @@ public enum FinderTaskRunner {
     /// 压缩为包。`destination` 为 nil 时自动落在源文件旁（快速压缩）；
     /// 传入则由调用方指定（右键「压缩为…」的存储面板结果）。
     /// `password` 非 nil 时创建加密包（ZIP / 7Z 均支持加密）。
+    /// `preserveMetadata`：是否保留 macOS 辅助文件（__MACOSX / .DS_Store / AppleDouble）。
+    /// 默认 true 保持与访达自带压缩一致；主程序按设置「右键压缩不包含隐藏文件」传 false 排除。
     public static func compress(
         items: [URL],
         deleteSource: Bool,
         destination: URL? = nil,
         password: String? = nil,
-        format: CreationFormat = .zip
+        format: CreationFormat = .zip,
+        preserveMetadata: Bool = true
     ) {
         guard !items.isEmpty else { return }
         beginTask()
@@ -439,10 +442,10 @@ public enum FinderTaskRunner {
                 symbol: "archivebox"
             ))
 
-            // 快速压缩：均衡档（level 5），保留 macOS 辅助文件（与访达压缩一致）
+            // 快速压缩：均衡档（level 5）；是否保留 macOS 辅助文件由调用方按设置传入
             let options = CreationOptions(
                 level: 5, format: format.archiveFormat, password: password,
-                preserveMetadata: true, threadLimit: ProcessorPreference.maximumCores
+                preserveMetadata: preserveMetadata, threadLimit: ProcessorPreference.maximumCores
             )
             do {
                 try runCancellable {

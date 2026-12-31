@@ -79,7 +79,15 @@ struct WindowModeController: NSViewRepresentable {
             // 欢迎窗 ↔ 主窗口尺寸切换（启动是小窗，打开压缩包后才恢复默认大小）
             if coordinator.lastWelcome != self.isWelcome {
                 let isFirstLayout = coordinator.lastWelcome == nil
-                let target = self.isWelcome ? Self.welcomeSize : Self.fullSize
+                // 默认用 mini 打开：打开后直接落到 mini 尺寸，不经过 900×600 的完整窗口
+                let target: NSSize
+                if self.isWelcome {
+                    target = Self.welcomeSize
+                } else if self.mode == .mini {
+                    target = Self.miniSize
+                } else {
+                    target = Self.fullSize
+                }
                 var frame = window.frame
                 frame.origin.y = frame.maxY - target.height   // 保持左上角位置不动
                 frame.size = target
@@ -96,11 +104,25 @@ struct WindowModeController: NSViewRepresentable {
                         height: min(minSize.height, target.height)
                     )
                 }
-                // 启动时直接落到小窗（无动画）；打开压缩包时平滑放大
-                window.setFrame(frame, display: true, animate: !isFirstLayout && !self.isWelcome)
+                // 启动时直接落到小窗（无动画）；打开压缩包时平滑放大；
+                // 默认 mini 打开时直接落到 mini 尺寸（无动画，避免先放大再收缩的闪动）
+                let animate = !isFirstLayout && !self.isWelcome && self.mode != .mini
+                window.setFrame(frame, display: true, animate: animate)
                 coordinator.lastWelcome = self.isWelcome
                 coordinator.lastMode = self.mode   // 同步，避免 mini 分支用旧状态误判
-                if self.isWelcome { coordinator.savedFrame = nil }
+                if self.isWelcome {
+                    coordinator.savedFrame = nil
+                } else if self.mode == .mini {
+                    // 记下完整窗口尺寸（左上角对齐），供「切回完整窗口」时恢复
+                    var full = frame
+                    full.origin.y = frame.maxY - Self.fullSize.height
+                    full.size = Self.fullSize
+                    if let visible = (window.screen ?? NSScreen.main)?.visibleFrame {
+                        full.origin.x = min(max(full.origin.x, visible.minX), visible.maxX - Self.fullSize.width)
+                        full.origin.y = min(max(full.origin.y, visible.minY), visible.maxY - Self.fullSize.height)
+                    }
+                    coordinator.savedFrame = full
+                }
             }
 
             // 创建选项页 ↔ 浏览页：选项页内容更高（每卷大小等全展开），
@@ -127,16 +149,19 @@ struct WindowModeController: NSViewRepresentable {
             if coordinator.lastMode != self.mode {
                 switch self.mode {
                 case .mini:
-                    coordinator.savedFrame = window.frame
-                    var origin = window.frame.origin
-                    // 保持窗口左上角不动
-                    origin.y = window.frame.maxY - Self.miniSize.height
-                    origin.x = window.frame.minX
-                    window.setFrame(
-                        NSRect(origin: origin, size: Self.miniSize),
-                        display: true,
-                        animate: true
-                    )
+                    // 欢迎态（尚未打开压缩包）只登记形态：等打开后由上面的 welcome 分支直接落到 mini
+                    if !self.isWelcome {
+                        coordinator.savedFrame = window.frame
+                        var origin = window.frame.origin
+                        // 保持窗口左上角不动
+                        origin.y = window.frame.maxY - Self.miniSize.height
+                        origin.x = window.frame.minX
+                        window.setFrame(
+                            NSRect(origin: origin, size: Self.miniSize),
+                            display: true,
+                            animate: true
+                        )
+                    }
                 case .full:
                     if let frame = coordinator.savedFrame {
                         window.setFrame(frame, display: true, animate: true)

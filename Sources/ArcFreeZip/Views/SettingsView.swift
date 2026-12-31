@@ -58,7 +58,7 @@ enum SettingsSection: String, CaseIterable, Identifiable {
              "多线程", "mmt", "右键", "菜单", "访达", "气泡", "锁", "提示",
              "更新", "检查更新", "升级", "版本", "github", "releases"]
         case .extract: ["定位", "详情面板", "访达", "浏览"]
-        case .compress: ["格式", "强度", "分卷", "辅助文件"]
+        case .compress: ["格式", "强度", "分卷", "辅助文件", "隐藏", "右键", "macOS", "__MACOSX", ".DS_Store"]
         case .passwordBook:
             ["密码", "密码本", "解锁", "加密", "自动填充", "自动保存", "钥匙串", "keychain",
              "常用密码", "右键", "设置密码"]
@@ -1230,6 +1230,7 @@ private struct CompressSettingsPage: View {
     @State private var format = AppSettings.defaultCreationFormat
     @State private var level = AppSettings.defaultCreationLevel
     @AppStorage(AppSettings.createSplitEnabledKey) private var splitEnabled = false
+    @AppStorage(AppSettings.finderCompressExcludeAuxiliaryKey) private var excludeAuxiliary = true
 
     /// 强度滑杆档位下标 ↔ -mx 值（与工作台同一组档位）
     private static let levels: [Int] = [0, 1, 5, 7, 9]
@@ -1286,6 +1287,19 @@ private struct CompressSettingsPage: View {
             }
         }
 
+        groupCaption("访达右键菜单")
+        SettingsCard {
+            SettingsRow(
+                title: "右键压缩不包含隐藏文件",
+                description: "从访达右键菜单压缩时，不写入 __MACOSX、.DS_Store、._* 这类隐藏辅助文件，压缩包更干净。关闭后与访达自带压缩一致（保留元数据）。",
+                showsDivider: false
+            ) {
+                Toggle("", isOn: $excludeAuxiliary)
+                    .toggleStyle(.switch)
+                    .labelsHidden()
+            }
+        }
+
         // 右下角恢复默认（布局）
         HStack {
             Spacer()
@@ -1295,6 +1309,7 @@ private struct CompressSettingsPage: View {
                 format = AppSettings.defaultCreationFormat
                 level = AppSettings.defaultCreationLevel
                 splitEnabled = false
+                excludeAuxiliary = true
             } label: {
                 Label("恢复出厂设置", systemImage: "arrow.counterclockwise")
                     .font(.system(size: 12))

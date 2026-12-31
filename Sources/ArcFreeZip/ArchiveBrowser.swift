@@ -2444,7 +2444,7 @@ final class ArchiveBrowser {
         windowMode = windowMode == .full ? .mini : .full
     }
 
-    /// 直接进入 mini 形态（自动化探针用；用户操作走 toggleMiniMode）。
+    /// 直接进入 mini 形态（外部打开默认用 mini / 自动化探针用；用户操作走 toggleMiniMode）。
     func enterMiniMode() {
         guard windowMode != .mini else { return }
         showsMiniPreview = false

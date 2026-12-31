@@ -263,6 +263,17 @@ enum AppSettings {
         defaultCreationLevel = 5
         defaultCreationSplitEnabled = false
         defaultCreationSplitSize = "100000000"
+        finderCompressExcludeAuxiliary = true
+    }
+
+    // MARK: - 访达右键压缩（压缩设置页）
+    /// 右键菜单压缩不包含隐藏辅助文件（__MACOSX、.DS_Store、._* 等）。
+    /// 默认开：与完整窗口新建压缩包的「清理辅助文件」一致；关闭后与访达自带压缩一致（保留元数据）。
+    static let finderCompressExcludeAuxiliaryKey = "afz-finder-compress-exclude-auxiliary"
+
+    static var finderCompressExcludeAuxiliary: Bool {
+        get { UserDefaults.standard.object(forKey: finderCompressExcludeAuxiliaryKey) as? Bool ?? true }
+        set { UserDefaults.standard.set(newValue, forKey: finderCompressExcludeAuxiliaryKey) }
     }
 
     // MARK: - 解压（解压设置页；只作用于主窗口中的解压动作）

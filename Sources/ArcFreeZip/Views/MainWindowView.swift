@@ -116,8 +116,10 @@ struct MainWindowView: View {
                     if ArchiveWindowRouter.shared.consumePendingCreationEncrypt() {
                         browser.creationPasswordEnabled = true
                     }
-                } else if let pendingURL = ArchiveWindowRouter.shared.consumePendingWindowURL() {
-                    browser.open(url: pendingURL)
+                } else if let pending = ArchiveWindowRouter.shared.consumePendingWindowRequest() {
+                    // 默认用 mini 打开：先切形态再 load，窗口直接落到 mini 尺寸（不闪完整窗）
+                    if pending.inMini { browser.enterMiniMode() }
+                    browser.open(url: pending.url)
                 }
             }
             // 调试探针统一开关：环境变量 AFZ_PROBE=1 或一次性标记文件 /tmp/afz-probe-enable

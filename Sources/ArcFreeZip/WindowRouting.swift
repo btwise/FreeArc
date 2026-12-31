@@ -25,7 +25,12 @@ final class ArchiveWindowRouter {
     /// scene 级 openWindow 动作（任一窗口出现时注入）。
     @ObservationIgnored private var openWindowAction: OpenWindowAction?
     /// 等待新窗口消费的打开请求（新建窗口后由该窗口 onAppear 取走）。
-    @ObservationIgnored private var pendingWindowURLs: [URL] = []
+    private struct PendingWindowOpen {
+        let url: URL
+        /// 是否以 mini 形态打开（仅外部打开且开启「默认用 FreeArc Mini 打开」时为 true）。
+        let inMini: Bool
+    }
+    @ObservationIgnored private var pendingWindowOpens: [PendingWindowOpen] = []
     /// 等待新窗口消费的「创建工作台」请求（文件盒「放入工作区」用）。
     @ObservationIgnored private var pendingCreationURLs: [URL]?
     /// 创建请求是否要求预开启加密（右键「加密压缩…」）。
@@ -102,24 +107,27 @@ final class ArchiveWindowRouter {
     /// 请求新开一个空窗口（托盘「打开应用」用；内部持有 openWindow 动作）。
     func openNewWindow() {
         ensureRegularActivation()
-        pendingWindowURLs.append(URL(fileURLWithPath: "/__afz_empty__"))
+        pendingWindowOpens.append(PendingWindowOpen(url: URL(fileURLWithPath: "/__afz_empty__"), inMini: false))
         openArchiveSceneWindow()
     }
 
     /// 优先复用「发起窗口」或当前 key 窗口（若为空窗），否则新开窗口。
-    func open(_ url: URL, preferred: ArchiveBrowser? = nil) {
+    /// `inMini`：外部打开且开启「默认用 FreeArc Mini 打开」时以 mini 形态展示。
+    func open(_ url: URL, preferred: ArchiveBrowser? = nil, inMini: Bool = false) {
         ensureRegularActivation()
         if let preferred, preferred.canReuseForOpen {
+            if inMini { preferred.enterMiniMode() }
             preferred.open(url: url)
             return
         }
         if let keyBrowser = browser(for: NSApp.keyWindow),
            keyBrowser.canReuseForOpen, keyBrowser !== preferred {
+            if inMini { keyBrowser.enterMiniMode() }
             keyBrowser.open(url: url)
             return
         }
         // 新开窗口：URL 入队，由新窗口 onAppear 取走
-        pendingWindowURLs.append(url)
+        pendingWindowOpens.append(PendingWindowOpen(url: url, inMini: inMini))
         openArchiveSceneWindow()
     }
 
@@ -182,48 +190,33 @@ final class ArchiveWindowRouter {
     // MARK: - 外部打开（Finder 双击 / 打开方式 / 冷启动）
 
     /// 把 URL 交给可复用的空窗，没有就新开一个窗口打开。
-    /// 「默认用 FreeArc Mini 打开」开关生效后，外部打开就绪即切轻量形态。
+    /// 「默认用 FreeArc Mini 打开」开启时，在打开之前就切到 mini 形态——
+    /// 窗口从第一帧起就是 mini 尺寸，不再先显示完整窗口再收缩。
     func openExternal(_ url: URL) {
         ensureRegularActivation()
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) { [self] in
+            let wantMini = AppSettings.openWithMini
             let target = browser(for: NSApp.keyWindow) ?? idleBrowser()
             if let target, target.canReuseForOpen {
+                if wantMini { target.enterMiniMode() }
                 target.open(url: url)
                 closeIdleWindows(except: target)
-                enterMiniIfEnabled(target)
             } else {
-                // 没有可用空窗 → 走应用内新开窗口路径（实例未知，窗口就绪后按 keyWindow 找）
-                open(url)
-                if AppSettings.openWithMini {
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.9) { [self] in
-                        if let opened = browser(for: NSApp.keyWindow) {
-                            enterMiniIfEnabled(opened)
-                        }
-                    }
-                }
+                // 没有可用空窗 → 新开窗口（URL 入队，由新窗口 onAppear 先按 inMini 切 mini 再打开）
+                open(url, inMini: wantMini)
             }
         }
     }
 
-    /// 「默认用 FreeArc Mini 打开」：外部打开就绪后切到轻量形态。
-    /// 延迟 0.55s：等「欢迎窗 → 完整窗」的尺寸分支跑完再切，否则 lastMode
-    /// 会被 900×600 的完整窗尺寸盖回（与探针 startMini 同一个坑，见 MainWindowView）。
-    private func enterMiniIfEnabled(_ browser: ArchiveBrowser) {
-        guard AppSettings.openWithMini, browser.windowMode != .mini else { return }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.55) {
-            browser.enterMiniMode()
+    /// 新窗口出现时取走归它所有的打开请求（⌘O 新开窗口 / 外部打开路径）。
+    func consumePendingWindowRequest() -> (url: URL, inMini: Bool)? {
+        while !pendingWindowOpens.isEmpty {
+            let request = pendingWindowOpens.removeFirst()
+            // 托盘「打开应用」的占位标记：不携带真实 URL，直接丢弃
+            if request.url.path == "/__afz_empty__" { continue }
+            return (request.url, request.inMini)
         }
-    }
-
-    /// 新窗口出现时取走归它所有的压缩包 URL（⌘O 新开窗口路径）。
-    func consumePendingWindowURL() -> URL? {
-        guard !pendingWindowURLs.isEmpty else { return nil }
-        let url = pendingWindowURLs.removeFirst()
-        // 托盘「打开应用」的占位标记：不携带真实 URL，直接丢弃
-        if url.path == "/__afz_empty__" {
-            return consumePendingWindowURL()
-        }
-        return url
+        return nil
     }
 
     // MARK: - 文件盒「放入工作区」（创建模式）
@@ -280,6 +273,10 @@ final class ArchiveWindowRouter {
     /// `initialURL`：批量打开时直接注入压缩包，不经过 router 排队（见 openBatch）。
     /// `cascadeIndex`：批量时逐窗错开，避免 N 个窗口完全重叠看不见。
     private func openFallbackMainWindow(initialURL: URL? = nil, cascadeIndex: Int = 0) {
+        // 外部打开且开启「默认用 FreeArc Mini 打开」：窗口从创建起就是 mini 尺寸，
+        // 避免 900×600 的完整窗口先露出一帧再收缩。
+        let preferMini = initialURL == nil
+            && pendingWindowOpens.first(where: { $0.url.path != "/__afz_empty__" })?.inMini == true
         let window = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 900, height: 600),
             styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
@@ -288,7 +285,9 @@ final class ArchiveWindowRouter {
         window.title = "FreeArc"
         window.titlebarAppearsTransparent = true
         window.titleVisibility = .hidden
-        window.minSize = NSSize(width: 880, height: 560)
+        window.minSize = preferMini
+            ? NSSize(width: 520, height: 380)
+            : NSSize(width: 880, height: 560)
         // 批量窗口各有自己的位置，不共用同一个 autosave frame（否则又被拉回同一处）
         if initialURL == nil { window.setFrameAutosaveName("afz-fallback-main") }
         window.contentView = NSHostingView(rootView: MainWindowView(
@@ -298,6 +297,14 @@ final class ArchiveWindowRouter {
         // ARC 管理窗口寿命：关窗时不能让 AppKit 再 release 一次（见 retainOwnedWindow）
         retainOwnedWindow(window)
         window.center()
+        if preferMini {
+            let mini = WindowModeController.miniSize
+            var frame = window.frame
+            frame.origin.x = (frame.midX - mini.width / 2).rounded()
+            frame.origin.y = (frame.midY - mini.height / 2).rounded()
+            frame.size = mini
+            window.setFrame(frame, display: false)
+        }
         if cascadeIndex > 0 {
             let shift = CGFloat(cascadeIndex) * 28
             var origin = NSPoint(x: window.frame.minX + shift, y: window.frame.minY - shift)
@@ -621,7 +628,10 @@ final class ArcFreeZipAppDelegate: NSObject, NSApplicationDelegate {
         case "compress":
             guard !paths.isEmpty else { return }
             enterBackgroundModeIfIdleLaunch()
-            FinderTaskRunner.compress(items: paths, deleteSource: trash, format: format())
+            FinderTaskRunner.compress(
+                items: paths, deleteSource: trash, format: format(),
+                preserveMetadata: !AppSettings.finderCompressExcludeAuxiliary
+            )
 
         case "compressto":
             // 右键「压缩为…」「加密压缩为…」：存储面板选位置 → 直接压缩，不进主窗口
@@ -699,7 +709,8 @@ final class ArcFreeZipAppDelegate: NSObject, NSApplicationDelegate {
                     deleteSource: false,
                     destination: destination,
                     password: password,
-                    format: chosen
+                    format: chosen,
+                    preserveMetadata: !AppSettings.finderCompressExcludeAuxiliary
                 )
             }
             if encrypt {
